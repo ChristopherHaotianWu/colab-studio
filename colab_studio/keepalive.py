@@ -43,6 +43,7 @@ class DualStateKeepAliveScheduler:
 
         self._lock = threading.Lock()
         self._enabled = False
+        self._execute_cli = True
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -67,18 +68,25 @@ class DualStateKeepAliveScheduler:
         with self._lock:
             self._last_activity_epoch = time.time()
 
-    def start(self, session_name: Optional[str] = None) -> Dict[str, Any]:
+    def start(self, session_name: Optional[str] = None, *, execute_cli: bool = True) -> Dict[str, Any]:
         already_running = False
         with self._lock:
             if session_name:
                 self._target_session = session_name
+            self._execute_cli = bool(execute_cli)
             if self._enabled and self._thread and self._thread.is_alive():
                 already_running = True
             else:
                 self._enabled = True
-                self._stop_ev.clear()
+                run_ev = threading.Event()
+                self._stop_ev = run_ev
                 self._last_activity_epoch = time.time()
-                self._thread = threading.Thread(target=self._loop, name="colab-studio-keepalive", daemon=True)
+                self._thread = threading.Thread(
+                    target=self._loop,
+                    args=(run_ev,),
+                    name="colab-studio-keepalive",
+                    daemon=True,
+                )
                 self._thread.start()
         if already_running:
             return self.status()
@@ -154,10 +162,13 @@ class DualStateKeepAliveScheduler:
                 self._ping_count += 1
         return self.status()
 
-    def _loop(self) -> None:
-        while not self._stop_ev.is_set():
-            self.pulse_once(execute_cli=True)
-            self._stop_ev.wait(self.interval_s)
+    def _loop(self, run_ev: Optional[threading.Event] = None) -> None:
+        ev = run_ev or self._stop_ev
+        while not ev.is_set():
+            with self._lock:
+                exec_cli = self._execute_cli
+            self.pulse_once(execute_cli=exec_cli)
+            ev.wait(self.interval_s)
 
     def status(self) -> Dict[str, Any]:
         now = time.time()

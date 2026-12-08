@@ -153,8 +153,12 @@
     }
 
     const next = await window.StudioBridge.invokeAction("start_sniper", payload);
-    if (next) applyIncomingSnapshot(next);
-    showToast("Sniper [" + strategy + "] 已启动: " + candidates.join(" -> "));
+    if (next) {
+      applyIncomingSnapshot(next);
+      showToast("Sniper [" + strategy + "] 已启动: " + candidates.join(" -> "));
+    } else {
+      showToast("❌ Sniper 启动失败（请检查策略/显存过滤参数或后端连接）");
+    }
   }
 
   async function updateAnalyticsFilter() {

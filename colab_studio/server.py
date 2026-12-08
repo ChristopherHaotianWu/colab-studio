@@ -17,7 +17,13 @@ from urllib.parse import parse_qs, urlsplit
 from .catalog import ACCELERATOR_SPECS, METRIC_CATALOG, PROFILES
 from .collector import StudioTelemetryHub
 from .ledger import DEFAULT_ANALYTICS_TZ, DEFAULT_MIN_SAMPLES, VALID_STRATEGIES, resolve_timezone
-from .orchestrator import MAX_HEDGED_CONCURRENCY, SNIPER_STRATEGIES, SniperConfig, validate_strategy
+from .orchestrator import (
+    MAX_HEDGED_CONCURRENCY,
+    SNIPER_STRATEGIES,
+    SniperConfig,
+    filter_and_order_candidates,
+    validate_strategy,
+)
 from .ui.renderer import render_studio_html
 
 MAX_ACTION_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -65,6 +71,8 @@ def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Option
     """Execute an interactive frontend or MCP action and return the updated snapshot."""
     args = payload or {}
     act = (action or "").strip().lower()
+    if not act:
+        raise ValueError("action must be a non-empty string")
 
     if act == "configure_view":
         profs = args.get("profiles")
@@ -134,6 +142,9 @@ def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Option
         resolve_timezone(raw_tz.strip())
 
         min_vram = _require_float(args.get("min_vram_gb", 0.0), "min_vram_gb", min_val=0.0, allow_zero=True)
+        filtered_cands = filter_and_order_candidates(cands, min_vram_gb=min_vram)
+        if not filtered_cands:
+            raise ValueError("No eligible accelerator candidates remain after applying min_vram_gb filter")
         poll_s = _require_float(args.get("poll_interval_s", 45.0), "poll_interval_s", min_val=0.0, allow_zero=False)
         max_rounds = _require_int(args.get("max_rounds", 40), "max_rounds", min_val=0)
         min_cu = _require_float(args.get("min_cu_balance", 50.0), "min_cu_balance", min_val=0.0, allow_zero=True)
@@ -173,7 +184,7 @@ def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Option
     elif act == "release_session":
         hub.sniper.release_session(args.get("session_name") or hub._gpu.get("session_name"))
         hub.keepalive.stop()
-    elif act:
+    else:
         raise ValueError(f"Unknown action: {act}")
 
     return hub.snapshot()

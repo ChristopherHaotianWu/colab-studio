@@ -75,7 +75,7 @@ _RE_COLAB_NEW_CMD_ALT = re.compile(
     re.I,
 )
 _RE_SNIPER_TRY = re.compile(
-    r"Round\s+(\d+)(?:/(\d+))?:\s*(?:尝试申请|Trying)\s+(?:GPU:|TPU:)?([A-Za-z0-9_]+).*?->\s*([A-Za-z0-9_.-]+)",
+    r"Round\s+(\d+)(?:/(?:\d+|∞))?(?:\s*\[[^\]]+\])?:\s*(?:尝试申请|Trying)\s+(?:GPU:|TPU:)?([A-Za-z0-9_]+).*?->\s*([A-Za-z0-9_.-]+)",
     re.I,
 )
 _RE_ALLOC_SUCCESS = re.compile(
@@ -122,7 +122,44 @@ def default_ledger_path() -> Path:
     )
 
 
+def detect_local_iana_zone() -> Optional[ZoneInfo]:
+    """Detect real system IANA timezone (DST-aware) from TZ env, /etc/localtime, or /etc/timezone."""
+    tz_env = os.environ.get("TZ", "").strip()
+    if tz_env:
+        cand = tz_env[1:].strip() if tz_env.startswith(":") else tz_env
+        if cand:
+            try:
+                return ZoneInfo(cand)
+            except (ZoneInfoNotFoundError, KeyError, ValueError):
+                pass
+
+    try:
+        real_lt = os.path.realpath("/etc/localtime")
+        marker = "zoneinfo/"
+        idx = real_lt.find(marker)
+        if idx >= 0:
+            iana_name = real_lt[idx + len(marker):].strip("/")
+            if iana_name:
+                return ZoneInfo(iana_name)
+    except (OSError, ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+
+    try:
+        etc_tz = Path("/etc/timezone")
+        if etc_tz.exists():
+            iana_name = etc_tz.read_text(encoding="utf-8", errors="ignore").strip()
+            if iana_name:
+                return ZoneInfo(iana_name)
+    except (OSError, ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+
+    return None
+
+
 def get_local_tzinfo() -> datetime.tzinfo:
+    iana = detect_local_iana_zone()
+    if iana is not None:
+        return iana
     tz = datetime.datetime.now().astimezone().tzinfo
     return tz if tz is not None else datetime.timezone.utc
 
@@ -144,13 +181,29 @@ def resolve_timezone(tz_name: Optional[Union[str, datetime.tzinfo]]) -> datetime
         raise ValueError(f"Invalid or unavailable IANA timezone: {cleaned!r}") from exc
 
 
+def _attach_source_tz_to_naive(
+    naive_dt: datetime.datetime,
+    source_tz: Optional[Union[str, datetime.tzinfo]],
+) -> datetime.datetime:
+    """Attach source_tz to a naive datetime without losing historical DST rules for local time."""
+    if source_tz is None or (isinstance(source_tz, str) and source_tz.strip().lower() in ("", "local")):
+        iana = detect_local_iana_zone()
+        if iana is not None:
+            return naive_dt.replace(tzinfo=iana)
+        # Fallback: let Python/OS compute local DST offset for THIS specific date, not today's fixed offset
+        return naive_dt.astimezone()
+    tz = resolve_timezone(source_tz)
+    return naive_dt.replace(tzinfo=tz)
+
+
 def parse_timestamp_to_utc(
     raw_ts: Optional[Union[str, datetime.datetime]],
     source_tz: Optional[Union[str, datetime.tzinfo]] = None,
 ) -> datetime.datetime:
     """
     Parse a timestamp into an aware UTC `datetime`.
-    - Naive timestamps receive `source_tz` (default: local system timezone) before UTC conversion.
+    - Naive timestamps receive `source_tz` (default: real system IANA timezone / date-aware local DST)
+      before UTC conversion.
     - Aware timestamps preserve their embedded offset and convert to UTC.
     - Supports Python 3.9 `fromisoformat` including trailing `Z` and compact `±HHMM` offsets.
     """
@@ -158,8 +211,7 @@ def parse_timestamp_to_utc(
         return datetime.datetime.now(datetime.timezone.utc)
     if isinstance(raw_ts, datetime.datetime):
         if raw_ts.tzinfo is None:
-            tz = resolve_timezone(source_tz)
-            return raw_ts.replace(tzinfo=tz).astimezone(datetime.timezone.utc)
+            return _attach_source_tz_to_naive(raw_ts, source_tz).astimezone(datetime.timezone.utc)
         return raw_ts.astimezone(datetime.timezone.utc)
 
     text = str(raw_ts).strip()
@@ -179,8 +231,7 @@ def parse_timestamp_to_utc(
         raise ValueError(f"Unparseable timestamp: {raw_ts!r}") from exc
 
     if dt.tzinfo is None:
-        tz = resolve_timezone(source_tz)
-        dt = dt.replace(tzinfo=tz)
+        dt = _attach_source_tz_to_naive(dt, source_tz)
     return dt.astimezone(datetime.timezone.utc)
 
 
@@ -443,7 +494,7 @@ def record_allocation_event(
     note: str = "",
     event_id: Optional[str] = None,
     ledger_path: Optional[Path] = None,
-    dedup: bool = True,
+    dedup: bool = False,
 ) -> Dict[str, Any]:
     """Create a schema v1 event and append it atomically under lock."""
     ev = build_allocation_event(
@@ -467,7 +518,7 @@ def record_allocation_event(
 
 def _extract_line_timestamp(
     line: str,
-    source_tz: datetime.tzinfo,
+    source_tz: Optional[Union[str, datetime.tzinfo]],
 ) -> Optional[datetime.datetime]:
     m = _RE_LOG_TS_BRACKET.search(line)
     raw = m.group(1) if m else None
@@ -498,7 +549,11 @@ def parse_log_allocation_events(
       - `scripts/colab_submit.py` & `colab-studio submit`
       - `colab-studio sniper` logs
     """
-    tz = resolve_timezone(source_tz)
+    tz_for_parse: Optional[Union[str, datetime.tzinfo]]
+    if source_tz is None or (isinstance(source_tz, str) and source_tz.strip().lower() in ("", "local")):
+        tz_for_parse = detect_local_iana_zone()  # None -> per-timestamp OS DST fallback in parse_timestamp_to_utc
+    else:
+        tz_for_parse = resolve_timezone(source_tz)
     events: List[Dict[str, Any]] = []
     # Track most recent pending attempt per tier (and latest overall) to compute duration_sec & session_id
     pending_by_tier: Dict[str, Dict[str, Any]] = {}
@@ -591,14 +646,14 @@ def parse_log_allocation_events(
         line = raw.rstrip("\r\n")
         if not line.strip():
             continue
-        dt = _extract_line_timestamp(line, tz)
+        dt = _extract_line_timestamp(line, tz_for_parse)
         if dt is not None:
             last_dt = dt
 
         # 1. Start-of-attempt markers
         m_sn_try = _RE_SNIPER_TRY.search(line)
         if m_sn_try:
-            _set_pending(m_sn_try.group(3), dt, rnd=int(m_sn_try.group(1)), sess=m_sn_try.group(4))
+            _set_pending(m_sn_try.group(2), dt, rnd=int(m_sn_try.group(1)), sess=m_sn_try.group(3))
             continue
 
         m_cmd = _RE_COLAB_NEW_CMD.search(line)
@@ -718,14 +773,16 @@ def import_log_file(
     lp = Path(log_path).expanduser()
     if not lp.exists() or not lp.is_file():
         raise FileNotFoundError(f"Log file not found: {lp}")
-    # Validate timezone upfront so invalid --source-tz fails cleanly even on empty files
-    tz = resolve_timezone(source_tz)
+    # Validate explicit timezone upfront; keep None/local DST-aware
+    is_local_default = source_tz is None or (isinstance(source_tz, str) and source_tz.strip().lower() in ("", "local"))
+    tz_display = str(resolve_timezone(source_tz))
+    tz_arg = None if is_local_default else resolve_timezone(source_tz)
     tag = (source_tag or lp.name).strip()
     lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
     parsed = parse_log_allocation_events(
         lines,
         source_tag=tag,
-        source_tz=tz,
+        source_tz=tz_arg,
         source="import_log",
         strategy=strategy,
     )
@@ -733,7 +790,7 @@ def import_log_file(
     return {
         "log_path": str(lp),
         "source_tag": tag,
-        "source_tz": str(tz),
+        "source_tz": tz_display,
         "parsed": len(parsed),
         "written": res["written"],
         "skipped_duplicate": res["skipped_duplicate"],
@@ -777,7 +834,8 @@ def _add_to_bucket(bucket: Dict[str, Any], rec: Dict[str, Any]) -> None:
         bucket[out] += 1
     else:
         bucket["error"] += 1
-    if out != "cancelled":
+    # P1-4: Exclude both `cancelled` and `hedged_released` (surplus secondary winner) from attempts denominator
+    if out not in ("cancelled", "hedged_released"):
         bucket["attempts"] += 1
     dur = rec.get("duration_sec")
     if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
@@ -935,7 +993,7 @@ def analyze_allocation_history(
         for h in hourly_out
         if h["sufficient_samples"]
         and h["success"] > 0
-        and (h["rate_limit_429_pct"] or 0.0) < 50.0
+        and (h["rate_limit_429_pct"] or 0.0) < 25.0
     ]
     recommended_windows.sort(
         key=lambda x: (
@@ -977,7 +1035,7 @@ def analyze_allocation_history(
         t_hours = []
         for hr, hb in enumerate(tier_hour_buckets.get(t_name, [])):
             hfin = _finalize_bucket(hb, min_samp)
-            if hfin["sufficient_samples"] and hfin["success"] > 0:
+            if hfin["sufficient_samples"] and hfin["success"] > 0 and (hfin["rate_limit_429_pct"] or 0.0) < 25.0:
                 t_hours.append((-(hfin["success_rate_pct"] or 0.0), -hfin["attempts"], hr, hfin["success_rate_pct"]))
         t_hours.sort()
         fin["best_hours"] = [f"{hr:02d}:00 ({sr:.0f}%)" for _, _, hr, sr in t_hours[:3]]

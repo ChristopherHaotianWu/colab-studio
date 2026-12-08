@@ -215,6 +215,7 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             mcp = ColabStudioMcpServer(data_dir=Path(td))
             mcp.hub.probe_colab = False
+            mcp.hub.keepalive.pulse_once = lambda execute_cli=True: mcp.hub.keepalive.status()
 
             init_res = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
             self.assertEqual(init_res["result"]["serverInfo"]["name"], "colab-studio")
@@ -303,6 +304,7 @@ class TestColabStudioEndToEnd(unittest.TestCase):
 
         # 4. Sniper ACQUIRED auto-binds & activates 4m Keep-Alive in hub.snapshot()
         hub = StudioTelemetryHub(job_name="ka-autobind", probe_colab=False)
+        hub.keepalive.pulse_once = lambda execute_cli=True: hub.keepalive.status()
         hub.sniper.start_sniper(SniperConfig(candidates=["A100"], auto_keepalive=True), dry_run=True)
         for _ in range(30):
             if hub.sniper.status()["state"] == "ACQUIRED":
@@ -409,6 +411,7 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             mcp = ColabStudioMcpServer(data_dir=Path(td))
             mcp.hub.probe_colab = False
+            mcp.hub.keepalive.pulse_once = lambda execute_cli=True: mcp.hub.keepalive.status()
 
             bad_rpc = mcp.handle_rpc([1, 2, 3])
             self.assertEqual(bad_rpc["error"]["code"], -32600)
@@ -1350,6 +1353,10 @@ class TestSniperStrategiesAndConcurrency(unittest.TestCase):
         self.assertEqual(orch2.status()["state"], "STOPPED")
         self.assertEqual(set(stopped2), set(created2))
         self.assertEqual(len(stopped2), 2)
+        recs_stop, _ = read_ledger(self._ledger)
+        stop_evs = [r for r in recs_stop if r.get("session_id") in set(created2)]
+        self.assertEqual(len(stop_evs), 2)
+        self.assertTrue(all(r["outcome"] == "cancelled" for r in stop_evs))
 
     def test_04_hedged_429_downgrade_event_wait_interrupt_max_rounds_zero_and_time_aware(self) -> None:
         import datetime as _dt
@@ -1818,6 +1825,402 @@ class TestCliHttpMcpUiIntegration(unittest.TestCase):
         self.assertIn("429", html)
         self.assertNotIn("<script src=", html)
         self.assertNotIn('<link rel="stylesheet"', html)
+
+
+class TestReviewHardeningRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._root = Path(self._tmpdir.name)
+        self._ledger = self._root / "allocation_history.jsonl"
+        self._env_patch = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "COLAB_STUDIO_REGISTRY": str(self._root / "jobs.json"),
+                "COLAB_STUDIO_LEDGER": str(self._ledger),
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+
+    @staticmethod
+    def _empty_account():
+        from colab_studio.account import AccountSnapshot
+        return AccountSnapshot(
+            tier="PRO+",
+            cu_balance=500.0,
+            active_sessions=0,
+            sessions=[],
+            eligible_gpus=["H100", "G4", "A100", "L4", "T4"],
+            source="colab_cli",
+        )
+
+    def test_01_p0_stop_and_restart_blocks_old_thread_resurrection(self) -> None:
+        from colab_studio.ledger import read_ledger
+
+        orch = SniperAndOrchestrator(ledger_path=self._ledger)
+        orch.account_adapter.query_live = lambda timeout_s=15.0: self._empty_account()
+
+        run1_entered = threading.Event()
+        run1_release = threading.Event()
+        stopped_sessions = []
+        sess_by_call = []
+
+        def _fake_sub(argv, **kw):
+            if argv[:2] == ["colab", "new"]:
+                sess = argv[argv.index("-s") + 1]
+                sess_by_call.append(sess)
+                if len(sess_by_call) == 1:
+                    # Run #1 hangs inside colab new while user stops and restarts Run #2
+                    run1_entered.set()
+                    run1_release.wait(timeout=4.0)
+                    return subprocess.CompletedProcess(argv, 0, "Session READY", "")
+                # Run #2 succeeds quickly
+                return subprocess.CompletedProcess(argv, 0, "Session READY", "")
+            if argv[:2] == ["colab", "stop"]:
+                stopped_sessions.append(argv[argv.index("-s") + 1])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        orch._run_subprocess = _fake_sub
+        try:
+            # Start Run #1
+            orch.start_sniper(SniperConfig(candidates=["H100"], strategy="conservative", poll_interval_s=0.05))
+            self.assertTrue(run1_entered.wait(timeout=2.0))
+            run1_thread = orch._thread
+
+            # Stop Run #1 (while Run #1 is still blocked inside colab new)
+            stop_th = threading.Thread(target=orch.stop_sniper, kwargs={"release_session": False})
+            stop_th.start()
+            # Wait briefly so stop_sniper sets Run #1's Event and marks STOPPED before join times out?
+            # Even better: simulate immediate restart right after stop_sniper sets state=STOPPED!
+            for _ in range(50):
+                if orch.status()["state"] == "STOPPED":
+                    break
+                time.sleep(0.01)
+
+            # Start Run #2 immediately (mints a NEW Event, NEVER clears Run #1's Event!)
+            orch.start_sniper(SniperConfig(candidates=["G4"], strategy="conservative", poll_interval_s=0.05))
+            run2_thread = orch._thread
+            if run2_thread is not None:
+                run2_thread.join(timeout=3.0)
+            st_run2 = orch.status()
+            self.assertEqual(st_run2["state"], "ACQUIRED")
+            self.assertEqual(st_run2["acquired_tier"], "G4")
+            run2_sess = st_run2["acquired_session"]
+
+            # Now unblock lingering Run #1 thread so it returns rc=0 late!
+            run1_release.set()
+            if run1_thread is not None:
+                run1_thread.join(timeout=3.0)
+            stop_th.join(timeout=3.0)
+
+            # Run #1 MUST NOT overwrite Run #2's session, and MUST have stopped its own stale session!
+            self.assertEqual(orch.status()["state"], "ACQUIRED")
+            self.assertEqual(orch.status()["acquired_session"], run2_sess)
+            self.assertIn(sess_by_call[0], stopped_sessions)
+            self.assertNotIn(run2_sess, stopped_sessions)
+            # Run #1 did NOT spin up additional rounds after restart
+            self.assertEqual(len(sess_by_call), 2)
+        finally:
+            run1_release.set()
+            orch.stop_sniper()
+
+        recs, _ = read_ledger(self._ledger)
+        self.assertTrue(any(r["session_id"] == sess_by_call[0] and r["outcome"] == "cancelled" for r in recs))
+        self.assertTrue(any(r["session_id"] == run2_sess and r["outcome"] == "success" for r in recs))
+
+    def test_02_p1_1_strict_target_fail_closed_and_session_name_isolation(self) -> None:
+        from colab_studio.ledger import read_ledger
+
+        # 1. account._parse_sessions_output must NOT be spoofed by session names like `studio-h100-...`
+        parsed_t4 = ColabAccountAdapter._parse_sessions_output(
+            "[studio-h100-99999] gpu-t4-s-abc | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(parsed_t4[0]["accelerator"], "T4")
+
+        parsed_cpu = ColabAccountAdapter._parse_sessions_output(
+            "[studio-h100-88888] cpu-s-xyz | Hardware: CPU | Shape: High-RAM | Variant: CPU\n"
+        )
+        self.assertEqual(parsed_cpu[0]["accelerator"], "CPU")
+
+        parsed_no_hw = ColabAccountAdapter._parse_sessions_output(
+            "[studio-h100-77777] unknown-runtime-id\n"
+        )
+        self.assertIsNone(parsed_no_hw[0]["accelerator"])
+
+        # 2. strict_target fail-closed when nvidia-smi & sessions cannot verify real GPU (even if stdout mentions session name `studio-h100-...`)
+        orch = SniperAndOrchestrator(ledger_path=self._ledger)
+        orch.account_adapter.query_live = lambda timeout_s=15.0: self._empty_account()
+        stopped = []
+
+        def _fake_unverified(argv, **kw):
+            if argv[:2] == ["colab", "new"]:
+                sess = argv[argv.index("-s") + 1]
+                return subprocess.CompletedProcess(argv, 0, f"Created session {sess} READY", "")
+            if argv[:2] == ["colab", "exec"]:
+                return subprocess.CompletedProcess(argv, 1, "", "nvidia-smi: command not found")
+            if argv[:2] == ["colab", "stop"]:
+                stopped.append(argv[argv.index("-s") + 1])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        orch._run_subprocess = _fake_unverified
+        # Speed up the 1.5s retry wait in test by mocking _probe_nvidia_smi_once? Actually test real _verify_allocated_hardware
+        # with an event whose wait is instant, OR verify directly:
+        fast_ev = threading.Event()
+        orig_wait = fast_ev.wait
+        fast_ev.wait = lambda timeout=None: orig_wait(0.01)  # type: ignore[assignment]
+        t_v, v_v = orch._verify_allocated_hardware(
+            "studio-h100-55555", "H100", "Created session studio-h100-55555 READY", {}, run_ev=fast_ev
+        )
+        self.assertIsNone(t_v)
+        self.assertIsNone(v_v)
+
+        # Also test full strict_target loop rejects unverified session, stops it, and logs downgraded_rejected
+        orch._verify_allocated_hardware = lambda s, rt, out, env, run_ev=None: (None, None)
+        orch.start_sniper(
+            SniperConfig(candidates=["H100"], min_vram_gb=80.0, strategy="strict_target", poll_interval_s=0.05, max_rounds=1)
+        )
+        if orch._thread is not None:
+            orch._thread.join(timeout=3.0)
+        self.assertEqual(orch.status()["state"], "STOPPED")
+        self.assertEqual(len(stopped), 1)
+        recs, _ = read_ledger(self._ledger)
+        self.assertEqual(recs[-1]["outcome"], "downgraded_rejected")
+
+        # 3. Measured VRAM floor check in _is_hardware_acceptable_strict (e.g. reported 15GB < 80*0.85 -> rejected!)
+        self.assertFalse(orch._is_hardware_acceptable_strict("G4", 15.0, ["G4"], 80.0))
+        self.assertTrue(orch._is_hardware_acceptable_strict("L4", 22.03, ["L4"], 24.0))
+        self.assertFalse(orch._is_hardware_acceptable_strict(None, 96.0, ["G4"], 80.0))
+
+    def test_03_p1_2_local_iana_dst_import_idempotency(self) -> None:
+        from colab_studio.ledger import import_log_file, parse_timestamp_to_utc, read_ledger
+
+        log_dst = self._root / "dst_span.log"
+        log_dst.write_text(
+            "\n".join([
+                # Winter (PST = UTC-8): 2026-01-15 10:00:00 -> 2026-01-15T18:00:00Z
+                "[audit-orch 2026-01-15 10:00:00] Allocated G4 session 'dst-winter-1' successfully.",
+                # Summer (PDT = UTC-7): 2026-07-15 10:00:00 -> 2026-07-15T17:00:00Z
+                "[audit-orch 2026-07-15 10:00:00] Allocated G4 session 'dst-summer-2' successfully.",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        with unittest.mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+            r1 = import_log_file(log_dst, ledger_path=self._ledger)
+            self.assertEqual(r1["source_tz"], "America/Los_Angeles")
+            self.assertEqual(r1["written"], 2)
+            # Re-import must be 100% idempotent
+            r2 = import_log_file(log_dst, ledger_path=self._ledger)
+            self.assertEqual(r2["written"], 0)
+            self.assertEqual(r2["skipped_duplicate"], 2)
+
+            recs, _ = read_ledger(self._ledger)
+            self.assertEqual(recs[0]["ts_utc"], "2026-01-15T18:00:00Z")
+            self.assertEqual(recs[1]["ts_utc"], "2026-07-15T17:00:00Z")
+
+        # When detect_local_iana_zone() returns None, fallback still uses date-specific dt.astimezone()
+        with unittest.mock.patch("colab_studio.ledger.detect_local_iana_zone", return_value=None):
+            dt_u = parse_timestamp_to_utc("2026-07-15 10:00:00")
+            self.assertIsNotNone(dt_u.tzinfo)
+
+    def test_04_p1_3_hedged_serial_tail_429_downgrade_and_p2_2_timeout_cleanup(self) -> None:
+        from colab_studio.ledger import read_ledger
+
+        orch = SniperAndOrchestrator(ledger_path=self._ledger)
+        orch.account_adapter.query_live = lambda timeout_s=15.0: self._empty_account()
+        calls = []
+        stopped = []
+
+        def _fake_tail_429(argv, **kw):
+            if argv[:2] == ["colab", "new"]:
+                tier = argv[argv.index("--gpu") + 1]
+                calls.append(tier)
+                if len(calls) <= 2:
+                    # Top-2 burst (H100, G4) unavailable
+                    return subprocess.CompletedProcess(argv, 1, "", "HTTP 503 capacity unavailable")
+                if len(calls) == 3:
+                    # Serial tail (A100) hits HTTP 429 -> must downgrade hedged_burst -> conservative!
+                    return subprocess.CompletedProcess(argv, 1, "", "HTTP 429 Too Many Requests")
+                # Round 2 single-lane conservative: H100 times out (P2-2 triggers stop!), then G4 succeeds
+                if tier == "H100":
+                    raise subprocess.TimeoutExpired(argv, 180)
+                return subprocess.CompletedProcess(argv, 0, "Session READY", "")
+            if argv[:2] == ["colab", "stop"]:
+                stopped.append(argv[argv.index("-s") + 1])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        orch._run_subprocess = _fake_tail_429
+        try:
+            orch.start_sniper(
+                SniperConfig(
+                    candidates=["H100", "G4", "A100"],
+                    strategy="hedged_burst",
+                    poll_interval_s=0.05,
+                    jitter_ratio=0.0,
+                    max_rounds=3,
+                )
+            )
+            if orch._thread is not None:
+                orch._thread.join(timeout=4.0)
+            st = orch.status()
+            self.assertEqual(st["state"], "ACQUIRED")
+            self.assertEqual(st["acquired_tier"], "G4")
+            self.assertEqual(st["strategy"], "conservative")
+            self.assertEqual(st["strategy_downgraded_from"], "hedged_burst")
+            # P2-2: TimeoutExpired on H100 sent best-effort `colab stop`
+            self.assertEqual(len(stopped), 1)
+        finally:
+            orch.stop_sniper()
+
+        recs, _ = read_ledger(self._ledger)
+        self.assertTrue(any(r["requested_tier"] == "A100" and r["outcome"] == "rate_limited_429" and r["strategy"] == "hedged_burst" for r in recs))
+        self.assertTrue(any(r["requested_tier"] == "G4" and r["outcome"] == "success" and r["strategy"] == "conservative" for r in recs))
+
+    def test_05_p1_4_hedged_released_denominator_and_window_mutex(self) -> None:
+        import datetime as _dt
+        from colab_studio.ledger import analyze_allocation_history, record_allocation_event
+
+        # NY 10:00 EST (2026-01-08 15:00Z): 2 success, 1 unavailable, 1 rate_limited_429 (25.0%),
+        # plus 2 hedged_released and 1 cancelled (both excluded from attempts denominator!)
+        rows = [
+            ("2026-01-08T15:01:00Z", "G4", "success"),
+            ("2026-01-08T15:02:00Z", "G4", "success"),
+            ("2026-01-08T15:03:00Z", "G4", "unavailable"),
+            ("2026-01-08T15:04:00Z", "G4", "rate_limited_429"),
+            ("2026-01-08T15:05:00Z", "G4", "hedged_released"),
+            ("2026-01-08T15:06:00Z", "G4", "hedged_released"),
+            ("2026-01-08T15:07:00Z", "G4", "cancelled"),
+        ]
+        for ts, tier, out in rows:
+            record_allocation_event(
+                requested_tier=tier,
+                allocated_tier=tier if out in ("success", "hedged_released") else None,
+                outcome=out,
+                strategy="hedged_burst",
+                ts_utc=ts,
+                ledger_path=self._ledger,
+            )
+        rep = analyze_allocation_history(
+            ledger_path=self._ledger,
+            timezone_name="America/New_York",
+            min_samples=3,
+            now_utc=_dt.datetime(2026, 1, 8, 15, 30, tzinfo=_dt.timezone.utc),
+        )
+        self.assertEqual(rep["summary"]["attempts"], 4)
+        self.assertEqual(rep["summary"]["hedged_released"], 2)
+        self.assertEqual(rep["summary"]["cancelled"], 1)
+        self.assertEqual(rep["summary"]["success_rate_pct"], 50.0)
+        self.assertEqual(rep["summary"]["rate_limit_429_pct"], 25.0)
+        # 25.0% 429 rate -> strictly in avoid_windows, MUST NOT appear in recommended_windows or best_hours
+        self.assertEqual([w["hour"] for w in rep["avoid_windows"]], [10])
+        self.assertEqual(rep["recommended_windows"], [])
+        self.assertEqual(rep["by_tier"][0]["best_hours"], [])
+
+    def test_06_p1_5_skip_unknown_cpu_session_and_p1_6_dry_run_isolation(self) -> None:
+        from colab_studio.account import AccountSnapshot
+
+        # P1-5: Unknown/CPU active session must NOT be mis-adopted as G4
+        orch = SniperAndOrchestrator(ledger_path=self._ledger)
+        orch.account_adapter.query_live = lambda timeout_s=15.0: AccountSnapshot(
+            tier="PRO+",
+            cu_balance=400.0,
+            active_sessions=1,
+            sessions=[{"name": "mystery-cpu-sess", "accelerator": None, "raw": ""}],
+            eligible_gpus=["G4", "A100"],
+            source="colab_cli",
+        )
+        new_called = []
+        orch._run_subprocess = lambda argv, **kw: (
+            new_called.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "Session READY", "")
+        )
+        orch.start_sniper(SniperConfig(candidates=["G4", "A100"], min_vram_gb=24.0, strategy="conservative", poll_interval_s=0.05))
+        if orch._thread is not None:
+            orch._thread.join(timeout=3.0)
+        self.assertEqual(orch.status()["state"], "ACQUIRED")
+        self.assertNotEqual(orch.status()["acquired_session"], "mystery-cpu-sess")
+        self.assertEqual(len(new_called), 1)
+        self.assertIn("G4", new_called[0])
+
+        # P1-6: dry_run=True must NOT start idle_auto_stop watcher or invoke real colab CLI
+        hub = StudioTelemetryHub(job_name="dry-iso", probe_colab=False, ledger_path=self._ledger)
+        try:
+            with unittest.mock.patch("subprocess.run", side_effect=AssertionError("real subprocess.run called in dry_run!")):
+                hub.sniper.start_sniper(
+                    SniperConfig(
+                        candidates=["G4"],
+                        strategy="strict_target",
+                        auto_keepalive=True,
+                        idle_auto_stop_min=0.001,
+                    ),
+                    dry_run=True,
+                )
+                if hub.sniper._thread is not None:
+                    hub.sniper._thread.join(timeout=3.0)
+                time.sleep(0.05)
+                self.assertEqual(hub.sniper.status()["state"], "ACQUIRED")
+                self.assertIsNone(hub.sniper._idle_watch_thread)
+                self.assertTrue(hub.keepalive.status()["enabled"])
+                self.assertFalse(hub.keepalive._execute_cli)
+        finally:
+            hub.keepalive.stop()
+            hub.sniper.stop_sniper()
+
+    def test_07_p2_regex_infinity_rounds_validation_escape_and_cache(self) -> None:
+        from colab_studio.collector import render_brief_report, render_markdown_report
+        from colab_studio.ledger import parse_log_allocation_events, record_allocation_event
+        from colab_studio.server import dispatch_studio_action
+
+        # P2-3: parse new sniper log format with `1/∞ [time_aware]:`
+        evs = parse_log_allocation_events([
+            "[sniper 2026-12-08T05:00:00Z] Round 1/∞ [time_aware]: 尝试申请 G4 (96.0GB) -> studio-g4-12345",
+            "[sniper 2026-12-08T05:00:45Z] Allocated G4 session 'studio-g4-12345' successfully!",
+        ])
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["round"], 1)
+        self.assertEqual(evs[0]["session_id"], "studio-g4-12345")
+        self.assertEqual(evs[0]["duration_sec"], 45.0)
+
+        # P2-4: alloc_max_rounds == 0 renders as `∞`, never `/0`
+        snap_inf = {
+            "job_name": "inf-test",
+            "active_profiles": ["colab"],
+            "gpu": {"allocation_state": "QUEUING", "has_gpu": False, "requested_tier": "H100", "alloc_round": 7, "alloc_max_rounds": 0},
+            "account": {"tier": "PRO+", "cu_balance": 500.0, "active_sessions": 0},
+            "runtime": {"status": "RUNNING", "heartbeat_health": "LIVE"},
+            "keepalive": {"enabled": False},
+        }
+        md_full = render_markdown_report(snap_inf)
+        md_brief = render_brief_report(snap_inf)
+        self.assertIn("7/∞", md_full)
+        self.assertNotIn("7/0", md_full)
+        self.assertIn("7/∞", md_brief)
+        self.assertNotIn("7/0", md_brief)
+
+        # P2-5: empty action & empty filtered candidates rejected with ValueError
+        hub = StudioTelemetryHub(job_name="p2-val", probe_colab=False, ledger_path=self._ledger)
+        with self.assertRaises(ValueError):
+            dispatch_studio_action(hub, "", {})
+        with self.assertRaises(ValueError):
+            dispatch_studio_action(hub, "start_sniper", {"candidates": ["T4"], "min_vram_gb": 80})
+
+        # P2-5: hover_cards.js escapes single quotes and backslashes
+        hc_js = (REPO_ROOT / "colab_studio" / "ui" / "hover_cards.js").read_text(encoding="utf-8")
+        self.assertIn("&#39;", hc_js)
+        self.assertIn("&#92;", hc_js)
+
+        # P2-6: get_analytics caches repeated reads and invalidates when ledger changes
+        a1 = hub.get_analytics()
+        a2 = hub.get_analytics()
+        self.assertIs(a1, a2)
+        record_allocation_event(requested_tier="G4", allocated_tier="G4", outcome="success", ledger_path=self._ledger)
+        a3 = hub.get_analytics()
+        self.assertIsNot(a1, a3)
+        self.assertEqual(a3["summary"]["success"], 1)
 
 
 if __name__ == "__main__":

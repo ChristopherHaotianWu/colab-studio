@@ -47,7 +47,7 @@ class DemoWorkloadSimulator:
             "eligible_tpus": ["V6E1", "V5E1"],
             "proxy_mode": "env_http",
         })
-        self.hub.keepalive.start("studio-a100-94487")
+        self.hub.keepalive.start("studio-a100-94487", execute_cli=False)
         self.hub.feed_line("[sniper] Round 1/40: Trying T4 (16GB) -> Allocated T4 session 'studio-t4-10214'")
         self.hub.feed_line("RuntimeError: CUDA out of memory (OOM_VRAM_WALL on T4 16GB; --drop-on-oom escalating -> A100 40GB)")
         self.hub.feed_line("Stopping T4 session 'studio-t4-10214'")

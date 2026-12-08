@@ -610,6 +610,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 poll_interval_s=args.interval,
                 max_rounds=args.max_rounds,
                 min_cu_balance=args.min_balance,
+                auto_keepalive=not args.dry_run,
                 strategy=args.strategy,
                 timezone=args.timezone,
                 min_samples=args.min_samples,

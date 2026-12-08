@@ -12,6 +12,7 @@ Ingests:
 from __future__ import annotations
 
 import collections
+import datetime
 import json
 import os
 import re
@@ -44,6 +45,7 @@ from .ledger import (
     _extract_line_timestamp,
     analyze_allocation_history,
     append_events,
+    default_ledger_path,
     get_local_tzinfo,
     make_import_event_id,
     parse_log_allocation_events,
@@ -222,6 +224,8 @@ class StudioTelemetryHub:
         self._analytics_tier: Optional[str] = None
         self._analytics_strategy: Optional[str] = None
         self._analytics_min_samples: int = DEFAULT_MIN_SAMPLES
+        self._analytics_cache_key: Optional[tuple] = None
+        self._analytics_cache_val: Optional[Dict[str, Any]] = None
 
         # Incremental log file cursor
         self._log_offset: int = 0
@@ -297,7 +301,7 @@ class StudioTelemetryHub:
             self._account["active_sessions"] = max(1, int(self._account.get("active_sessions") or 0))
         self.keepalive.bind_session(session_name, is_busy_fn=self._is_runtime_busy)
         if auto_keepalive and not self.keepalive.status().get("enabled"):
-            self.keepalive.start(session_name)
+            self.keepalive.start(session_name, execute_cli=not bool(self.sniper._dry_run))
 
     def _record_external_log_allocation(self, line: str) -> None:
         """Capture external orchestrator allocation outcomes from watched logs into the ledger."""
@@ -398,14 +402,31 @@ class StudioTelemetryHub:
             tier_eff = tier if tier is not None else self._analytics_tier
             strat_eff = strategy if strategy is not None else self._analytics_strategy
             ms_eff = min_samples if min_samples is not None else self._analytics_min_samples
-        return analyze_allocation_history(
-            ledger_path=self.ledger_path,
+        eff_path = self.ledger_path or default_ledger_path()
+        try:
+            st = eff_path.stat()
+            file_sig: tuple = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            file_sig = (None, 0)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        hour_key = (now_utc.year, now_utc.month, now_utc.day, now_utc.hour)
+        cache_key = (str(eff_path), file_sig[0], file_sig[1], tz_eff, tier_eff, strat_eff, days, ms_eff, hour_key)
+        with self._lock:
+            if self._analytics_cache_key == cache_key and self._analytics_cache_val is not None:
+                return self._analytics_cache_val
+        result = analyze_allocation_history(
+            ledger_path=eff_path,
             timezone_name=tz_eff,
             tier=tier_eff,
             strategy=strat_eff,
             days=days,
             min_samples=ms_eff,
+            now_utc=now_utc,
         )
+        with self._lock:
+            self._analytics_cache_key = cache_key
+            self._analytics_cache_val = result
+        return result
 
     def configure_view(
         self,
@@ -638,7 +659,8 @@ class StudioTelemetryHub:
                 self._gpu["alloc_round"] = rnd
                 self._gpu["alloc_max_rounds"] = max_r
                 self._account["active_sessions"] = 0
-                self._runtime["current_task"] = f"排队申请 {tier} (第 {rnd}/{max_r} 轮)"
+                max_lbl = "∞" if max_r == 0 else str(max_r)
+                self._runtime["current_task"] = f"排队申请 {tier} (第 {rnd}/{max_lbl} 轮)"
             self.keepalive.bind_session(None)
 
         m_ok = _RE_ALLOC_OK.search(line)
@@ -894,7 +916,7 @@ class StudioTelemetryHub:
         if need_ka_bind:
             self.keepalive.bind_session(need_ka_bind, is_busy_fn=self._is_runtime_busy)
             if need_ka_start and not self.keepalive.status().get("enabled"):
-                self.keepalive.start(need_ka_start)
+                self.keepalive.start(need_ka_start, execute_cli=not bool(sniper_st.get("dry_run")))
 
         try:
             analytics_data = self.get_analytics()
@@ -962,8 +984,10 @@ def render_markdown_report(snap: Dict[str, Any]) -> str:
         "ERROR_ABORTED": "🔴 异常中止 (ERROR_ABORTED)",
     }
     state_str = badge_map.get(g.get("allocation_state", "NO_GPU"), str(g.get("allocation_state")))
+    max_r = g.get("alloc_max_rounds")
+    max_r_lbl = "∞" if max_r == 0 else (str(max_r) if max_r is not None else "?")
     sess_str = g.get("session_name") or (
-        f"第 {g.get('alloc_round')}/{g.get('alloc_max_rounds')} 轮" if g.get("alloc_round") else "无"
+        f"第 {g.get('alloc_round')}/{max_r_lbl} 轮" if g.get("alloc_round") else "无"
     )
     vram_str = (
         f"{g['vram_used_gb']} / {g['vram_total_gb']} GB ({g.get('vram_alloc_pct', '—')}%)"
@@ -1180,7 +1204,9 @@ def render_brief_report(
     }.get(g.get("allocation_state", "NO_GPU"), str(g.get("allocation_state", "NO_GPU")))
 
     if g.get("allocation_state") == "QUEUING" and g.get("alloc_round"):
-        state_short += f" ({g['alloc_round']}/{g.get('alloc_max_rounds', '?')}轮)"
+        max_r = g.get("alloc_max_rounds")
+        max_r_lbl = "∞" if max_r == 0 else (str(max_r) if max_r is not None else "?")
+        state_short += f" ({g['alloc_round']}/{max_r_lbl}轮)"
 
     model_str = (g.get("actual_model") or g.get("requested_tier") or "未分配") if g.get("has_gpu") else "未分配"
     req_str = f" (申请 {g['requested_tier']})" if g.get("requested_tier") else ""

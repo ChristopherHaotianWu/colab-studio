@@ -278,10 +278,22 @@ class ColabAccountAdapter:
                 sess_name = parts[0].strip("[]")
                 if not sess_name or sess_name.lower() in ("colab", "error", "warning"):
                     continue
-                gpu_guess = None
-                for tier in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1"):
-                    if tier in ln.upper():
-                        gpu_guess = tier
-                        break
+                gpu_guess: Optional[str] = None
+                # 1. Prefer explicit `Hardware: <ACCEL>` field so session names like `studio-h100-...` never spoof GPU tier
+                m_hw = re.search(r"\bHardware\s*:\s*([A-Za-z0-9_-]+)", ln, re.I)
+                if m_hw:
+                    hw_tok = m_hw.group(1).strip().upper()
+                    if hw_tok in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1"):
+                        gpu_guess = hw_tok
+                    elif hw_tok in ("CPU", "NONE", "N/A"):
+                        gpu_guess = "CPU"
+                else:
+                    # 2. Strip the first column (session name) before scanning metadata columns
+                    meta_rest = " ".join(parts[1:]).upper()
+                    if meta_rest:
+                        for tier in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1"):
+                            if re.search(rf"\b{tier}\b", meta_rest):
+                                gpu_guess = tier
+                                break
                 sessions.append({"name": sess_name, "accelerator": gpu_guess, "raw": ln})
         return sessions
