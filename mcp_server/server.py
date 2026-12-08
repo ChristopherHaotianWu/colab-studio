@@ -230,10 +230,12 @@ class ColabStudioMcpServer:
                 self.hub.job_name = str(args["job_name"])
             if "probe_remote_gpu" in args:
                 self.hub.probe_remote_gpu = bool(args["probe_remote_gpu"])
-            if args.get("profiles") or args.get("pinned_metrics"):
+            if "profiles" in args or "pinned_metrics" in args:
+                profs = args.get("profiles")
+                pinned = args.get("pinned_metrics")
                 self.hub.configure_view(
-                    profiles=args.get("profiles"),
-                    pinned_metrics=args.get("pinned_metrics"),
+                    profiles=profs if isinstance(profs, list) else None,
+                    pinned_metrics=pinned if isinstance(pinned, list) else None,
                 )
             snap = self.hub.snapshot()
             return {
@@ -277,10 +279,17 @@ class ColabStudioMcpServer:
 
         raise ValueError(f"Unknown tool: {name}")
 
-    def handle_rpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def handle_rpc(self, req: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(req, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be an object"},
+            }
         method = req.get("method", "")
         req_id = req.get("id")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
 
         # Notifications have no `id` and expect no response
         if req_id is None:
@@ -346,7 +355,11 @@ class ColabStudioMcpServer:
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tools_manifest()}}
             if method == "tools/call":
                 tname = params.get("name", "")
-                targs = params.get("arguments") or {}
+                targs = params.get("arguments")
+                if targs is None:
+                    targs = {}
+                elif not isinstance(targs, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
                 res = self.call_tool(tname, targs)
                 return {"jsonrpc": "2.0", "id": req_id, "result": res}
 
@@ -363,45 +376,75 @@ class ColabStudioMcpServer:
             }
 
 
+MAX_MCP_MESSAGE_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
 def serve_stdio(server: ColabStudioMcpServer) -> int:
     """Serve MCP over stdio supporting both newline-delimited JSON-RPC and Content-Length framing."""
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
-    while True:
-        first_line = stdin.readline()
-        if not first_line:
-            break
-        stripped = first_line.strip()
-        if not stripped:
-            continue
-
-        use_header_framing = False
-        if stripped.lower().startswith(b"content-length:"):
-            use_header_framing = True
-            length = int(stripped.split(b":", 1)[1].strip())
-            # Consume remaining headers until blank line
-            while True:
-                hline = stdin.readline()
-                if not hline or hline in (b"\r\n", b"\n"):
-                    break
-            raw_body = stdin.read(length)
+    def _write_frame(resp_obj: Dict[str, Any], header_framing: bool) -> None:
+        encoded = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+        if header_framing:
+            stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
         else:
-            raw_body = stripped
+            stdout.write(encoded + b"\n")
+        stdout.flush()
 
-        try:
-            req = json.loads(raw_body.decode("utf-8"))
-        except Exception:
-            continue
+    try:
+        while True:
+            first_line = stdin.readline()
+            if not first_line:
+                break
+            stripped = first_line.strip()
+            if not stripped:
+                continue
 
-        resp = server.handle_rpc(req)
-        if resp is not None:
-            encoded = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-            if use_header_framing:
-                stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
+            use_header_framing = False
+            if stripped.lower().startswith(b"content-length:"):
+                use_header_framing = True
+                length: Optional[int]
+                try:
+                    length = int(stripped.split(b":", 1)[1].strip())
+                except ValueError:
+                    length = None
+                # Always consume remaining headers until blank line before continuing
+                while True:
+                    hline = stdin.readline()
+                    if not hline or hline in (b"\r\n", b"\n"):
+                        break
+                if length is None or length <= 0:
+                    continue
+                if length > MAX_MCP_MESSAGE_BYTES:
+                    _write_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: Content-Length {length} exceeds max {MAX_MCP_MESSAGE_BYTES} bytes",
+                            },
+                        },
+                        header_framing=True,
+                    )
+                    continue
+                raw_body = stdin.read(length)
             else:
-                stdout.write(encoded + b"\n")
-            stdout.flush()
+                raw_body = stripped
+
+            try:
+                req = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                continue
+
+            resp = server.handle_rpc(req)
+            if resp is not None:
+                _write_frame(resp, header_framing=use_header_framing)
+    finally:
+        server._ensure_demo(False)
+        server.hub.keepalive.stop()
+        server.hub.sniper.stop_sniper(release_session=False)
     return 0
 
 

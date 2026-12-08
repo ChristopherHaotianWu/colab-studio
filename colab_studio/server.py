@@ -18,6 +18,9 @@ from .orchestrator import SniperConfig
 from .ui.renderer import render_studio_html
 
 
+MAX_ACTION_BODY_BYTES = 1024 * 1024  # 1 MiB
+
+
 def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execute an interactive frontend or MCP action and return the updated snapshot."""
     args = payload or {}
@@ -27,9 +30,15 @@ def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Option
         profs = args.get("profiles")
         metrics = args.get("pinned_metrics")
         auto_mode = args.get("auto_mode")
+        if profs is not None:
+            if not isinstance(profs, list) or not all(isinstance(p, str) for p in profs):
+                raise ValueError("profiles must be a list of strings")
+        if metrics is not None:
+            if not isinstance(metrics, list) or not all(isinstance(m, str) for m in metrics):
+                raise ValueError("pinned_metrics must be a list of strings")
         hub.configure_view(
-            profiles=profs if isinstance(profs, list) else None,
-            pinned_metrics=metrics if isinstance(metrics, list) else None,
+            profiles=profs,
+            pinned_metrics=metrics,
             auto_mode=auto_mode if isinstance(auto_mode, bool) else None,
         )
     elif act == "toggle_keepalive":
@@ -42,8 +51,15 @@ def dispatch_studio_action(hub: StudioTelemetryHub, action: str, payload: Option
     elif act == "pulse_keepalive":
         hub.keepalive.pulse_once(execute_cli=bool(args.get("execute_cli", False)))
     elif act == "start_sniper":
+        raw_cands = args.get("candidates")
+        if raw_cands is None:
+            cands = ["H100", "G4", "A100", "L4", "T4"]
+        else:
+            if not isinstance(raw_cands, (list, tuple)) or not all(isinstance(c, str) for c in raw_cands):
+                raise ValueError("candidates must be a list or tuple of strings")
+            cands = [c.upper() for c in raw_cands]
         cfg = SniperConfig(
-            candidates=[str(c).upper() for c in (args.get("candidates") or ["H100", "G4", "A100", "L4", "T4"])],
+            candidates=cands,
             min_vram_gb=float(args.get("min_vram_gb", 0.0)),
             poll_interval_s=float(args.get("poll_interval_s", 45.0)),
             max_rounds=int(args.get("max_rounds", 40)),
@@ -81,6 +97,10 @@ def create_http_server(
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             if self.path.startswith("/api/catalog"):
                 merged = dict(METRIC_CATALOG)
                 merged.update(hub.custom_catalog)
@@ -108,14 +128,33 @@ def create_http_server(
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path.startswith("/api/action"):
-                length = int(self.headers.get("Content-Length", "0") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    if length < 0:
+                        raise ValueError("negative content length")
+                except ValueError:
+                    self._send_json({"error": "invalid_content_length"}, status=400)
+                    return
+                if length > MAX_ACTION_BODY_BYTES:
+                    self._send_json(
+                        {"error": "payload_too_large", "max_bytes": MAX_ACTION_BODY_BYTES},
+                        status=413,
+                    )
+                    return
                 raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
                 try:
                     data = json.loads(raw) if raw else {}
                 except json.JSONDecodeError:
                     self._send_json({"error": "invalid_json"}, status=400)
                     return
-                updated = dispatch_studio_action(hub, str(data.get("action", "")), data)
+                if not isinstance(data, dict):
+                    self._send_json({"error": "invalid_payload", "detail": "JSON body must be an object"}, status=400)
+                    return
+                try:
+                    updated = dispatch_studio_action(hub, str(data.get("action", "")), data)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"error": "invalid_arguments", "detail": str(exc)}, status=400)
+                    return
                 self._send_json(updated)
                 return
             self.send_error(404)

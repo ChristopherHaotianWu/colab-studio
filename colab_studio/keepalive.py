@@ -68,16 +68,20 @@ class DualStateKeepAliveScheduler:
             self._last_activity_epoch = time.time()
 
     def start(self, session_name: Optional[str] = None) -> Dict[str, Any]:
+        already_running = False
         with self._lock:
             if session_name:
                 self._target_session = session_name
             if self._enabled and self._thread and self._thread.is_alive():
-                return self.status()
-            self._enabled = True
-            self._stop_ev.clear()
-            self._last_activity_epoch = time.time()
-            self._thread = threading.Thread(target=self._loop, name="colab-studio-keepalive", daemon=True)
-            self._thread.start()
+                already_running = True
+            else:
+                self._enabled = True
+                self._stop_ev.clear()
+                self._last_activity_epoch = time.time()
+                self._thread = threading.Thread(target=self._loop, name="colab-studio-keepalive", daemon=True)
+                self._thread.start()
+        if already_running:
+            return self.status()
         if self.on_event:
             self.on_event("keepalive", f"已开启 4 分钟双态无感保活 (Session={self._target_session or 'auto'})")
         return self.status()

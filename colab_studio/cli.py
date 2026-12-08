@@ -97,37 +97,49 @@ def _cmd_run(args: argparse.Namespace) -> int:
     hub.attach_command(" ".join(cmd))
 
     srv = None
-    if not args.no_web:
-        srv = create_http_server(hub, host=args.host, port=args.port, refresh_s=args.refresh)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"[colab-studio] Live Observatory running at http://{args.host}:{args.port}/ | log={args.log}", flush=True)
+    srv_started = False
+    try:
+        if not args.no_web:
+            srv = create_http_server(hub, host=args.host, port=args.port, refresh_s=args.refresh)
+            srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_th.start()
+            srv_started = True
+            print(f"[colab-studio] Live Observatory running at http://{args.host}:{args.port}/ | log={args.log}", flush=True)
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    with args.log.open("a", encoding="utf-8") as lf:
-        assert proc.stdout is not None
         try:
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                lf.write(line)
-                lf.flush()
-                hub.feed_line(line)
-        except KeyboardInterrupt:
-            proc.terminate()
-    rc = proc.wait()
-    hub.mark_command_exited(rc)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except FileNotFoundError:
+            print(f"[colab-studio] Error: command not found: {cmd[0]}", file=sys.stderr, flush=True)
+            hub.mark_command_exited(127)
+            return 127
 
-    if srv and args.keep_web:
-        print(f"[colab-studio] Process exited (rc={rc}); keeping Observatory open at http://{args.host}:{args.port}/ (Ctrl+C to exit)", flush=True)
-        try:
-            while True:
-                time.sleep(1.0)
-        except KeyboardInterrupt:
-            pass
-    if srv:
-        srv.shutdown()
-        srv.server_close()
-    return rc
+        with args.log.open("a", encoding="utf-8") as lf:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    lf.write(line)
+                    lf.flush()
+                    hub.feed_line(line)
+            except KeyboardInterrupt:
+                proc.terminate()
+        rc = proc.wait()
+        hub.mark_command_exited(rc)
+
+        if srv and args.keep_web:
+            print(f"[colab-studio] Process exited (rc={rc}); keeping Observatory open at http://{args.host}:{args.port}/ (Ctrl+C to exit)", flush=True)
+            try:
+                while True:
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                pass
+        return rc
+    finally:
+        if srv:
+            if srv_started:
+                srv.shutdown()
+            srv.server_close()
 
 
 def _cmd_submit(args: argparse.Namespace) -> int:

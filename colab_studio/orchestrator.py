@@ -168,26 +168,30 @@ class SniperAndOrchestrator:
 
     def start_sniper(self, config: SniperConfig, dry_run: bool = False) -> Dict[str, Any]:
         """Start background Sniper auto-queue loop to acquire the highest-priority GPU."""
+        already_running = False
         with self._lock:
             if self._state in ("QUEUING", "RUNNING_JOB") and self._thread and self._thread.is_alive():
-                return self.status()
-            self._config = config
-            self._active_candidates = filter_and_order_candidates(config.candidates, config.min_vram_gb)
-            self._dropped_tiers = []
-            self._current_round = 0
-            self._acquired_session = None
-            self._acquired_tier = None
-            self._backoff_multiplier = 1.0
-            self._last_error = None
-            self._state = "QUEUING"
-            self._stop_ev.clear()
-            self._thread = threading.Thread(
-                target=self._sniper_loop,
-                args=(dry_run,),
-                name="colab-studio-sniper",
-                daemon=True,
-            )
-            self._thread.start()
+                already_running = True
+            else:
+                self._config = config
+                self._active_candidates = filter_and_order_candidates(config.candidates, config.min_vram_gb)
+                self._dropped_tiers = []
+                self._current_round = 0
+                self._acquired_session = None
+                self._acquired_tier = None
+                self._backoff_multiplier = 1.0
+                self._last_error = None
+                self._state = "QUEUING"
+                self._stop_ev.clear()
+                self._thread = threading.Thread(
+                    target=self._sniper_loop,
+                    args=(dry_run,),
+                    name="colab-studio-sniper",
+                    daemon=True,
+                )
+                self._thread.start()
+        if already_running:
+            return self.status()
         self._emit_log(
             f"Sniper 启动排队: 候选顺序 {' -> '.join(self._active_candidates)} "
             f"(min_vram={config.min_vram_gb}GB, min_cu={config.min_cu_balance} CU)"
