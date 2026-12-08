@@ -81,6 +81,10 @@ def create_http_server(
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             if self.path.startswith("/api/catalog"):
                 merged = dict(METRIC_CATALOG)
                 merged.update(hub.custom_catalog)
@@ -108,14 +112,27 @@ def create_http_server(
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path.startswith("/api/action"):
-                length = int(self.headers.get("Content-Length", "0") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    if length < 0:
+                        raise ValueError("negative content length")
+                except ValueError:
+                    self._send_json({"error": "invalid_content_length"}, status=400)
+                    return
                 raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
                 try:
                     data = json.loads(raw) if raw else {}
                 except json.JSONDecodeError:
                     self._send_json({"error": "invalid_json"}, status=400)
                     return
-                updated = dispatch_studio_action(hub, str(data.get("action", "")), data)
+                if not isinstance(data, dict):
+                    self._send_json({"error": "invalid_payload", "detail": "JSON body must be an object"}, status=400)
+                    return
+                try:
+                    updated = dispatch_studio_action(hub, str(data.get("action", "")), data)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"error": "invalid_arguments", "detail": str(exc)}, status=400)
+                    return
                 self._send_json(updated)
                 return
             self.send_error(404)

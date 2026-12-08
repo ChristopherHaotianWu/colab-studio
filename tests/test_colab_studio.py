@@ -296,6 +296,122 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         self.assertEqual(snap["keepalive"]["target_session"], snap["gpu"]["session_name"])
         hub.keepalive.stop()
 
+    def test_10_deadlock_safety_and_input_validation(self) -> None:
+        from colab_studio.cli import main as cli_main
+        from mcp_server.server import ColabStudioMcpServer
+
+        # 1. Repeated DualStateKeepAliveScheduler.start() must not self-deadlock
+        ka = DualStateKeepAliveScheduler(interval_s=30.0)
+        try:
+            st1 = ka.start("sess-repeat-1")
+            self.assertTrue(st1["enabled"])
+            st2 = ka.start("sess-repeat-1")
+            self.assertTrue(st2["enabled"])
+            self.assertEqual(st2["target_session"], "sess-repeat-1")
+        finally:
+            ka.stop()
+
+        # 2. Repeated SniperAndOrchestrator.start_sniper() while QUEUING must not self-deadlock
+        orch = SniperAndOrchestrator()
+        orig_loop = orch._sniper_loop
+        gate = threading.Event()
+        orch._sniper_loop = lambda dry_run=False: gate.wait(timeout=5.0)
+        try:
+            cfg = SniperConfig(candidates=["A100"], poll_interval_s=30.0)
+            s1 = orch.start_sniper(cfg, dry_run=True)
+            self.assertEqual(s1["state"], "QUEUING")
+            s2 = orch.start_sniper(cfg, dry_run=True)
+            self.assertEqual(s2["state"], "QUEUING")
+        finally:
+            gate.set()
+            orch.stop_sniper()
+            orch._sniper_loop = orig_loop
+
+        # 3. HTTP POST /api/action validates non-object JSON & bad argument types with 400
+        hub = StudioTelemetryHub(job_name="validation-test", probe_colab=False)
+        hub.keepalive.start("sess-http-ka")
+        srv = create_http_server(hub, host="127.0.0.1", port=0, refresh_s=2)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            # Enabling already-active keepalive via HTTP must return 200 without hanging
+            req_ka = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/action",
+                data=json.dumps({"action": "toggle_keepalive", "enable": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with direct_opener.open(req_ka, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["keepalive"]["enabled"])
+
+            # Non-object JSON array must return 400
+            req_arr = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/action",
+                data=b"[1, 2, 3]",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_arr:
+                direct_opener.open(req_arr, timeout=5)
+            self.assertEqual(ctx_arr.exception.code, 400)
+            ctx_arr.exception.close()
+
+            # Invalid parameter type in start_sniper must return 400
+            req_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/action",
+                data=json.dumps({"action": "start_sniper", "min_vram_gb": "not-a-number"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                direct_opener.open(req_bad, timeout=5)
+            self.assertEqual(ctx_bad.exception.code, 400)
+            ctx_bad.exception.close()
+        finally:
+            hub.keepalive.stop()
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. MCP server: non-dict JSON returns -32600 instead of crashing, and pinned_metrics can be cleared
+        with tempfile.TemporaryDirectory() as td:
+            mcp = ColabStudioMcpServer(data_dir=Path(td))
+            mcp.hub.probe_colab = False
+
+            bad_rpc = mcp.handle_rpc([1, 2, 3])
+            self.assertEqual(bad_rpc["error"]["code"], -32600)
+
+            r_pin = mcp.handle_rpc({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "configure_watch_panel", "arguments": {"pinned_metrics": ["loss"]}},
+            })
+            self.assertEqual(r_pin["result"]["structuredContent"]["pinned_metrics"], ["loss"])
+
+            r_prof_only = mcp.handle_rpc({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "configure_watch_panel", "arguments": {"profiles": ["rl"]}},
+            })
+            self.assertEqual(r_prof_only["result"]["structuredContent"]["pinned_metrics"], ["loss"])
+
+            r_clr = mcp.handle_rpc({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "configure_watch_panel", "arguments": {"pinned_metrics": []}},
+            })
+            self.assertEqual(r_clr["result"]["structuredContent"]["pinned_metrics"], [])
+
+        # 5. CLI `run` with missing binary returns 127 cleanly instead of raising FileNotFoundError
+        with tempfile.TemporaryDirectory() as td:
+            rc = cli_main(["run", "--no-colab", "--no-web", "--log-dir", td, "--", "nonexistent_cmd_colab_studio_xyz"])
+            self.assertEqual(rc, 127)
+
 
 if __name__ == "__main__":
     unittest.main()
