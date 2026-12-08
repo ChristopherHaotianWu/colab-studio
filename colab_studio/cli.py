@@ -38,6 +38,7 @@ from .collector import (
 )
 from .demo import DemoWorkloadSimulator
 from .discovery import register_job, resolve_target_job, unregister_job
+from .ledger import record_allocation_event
 from .orchestrator import (
     SniperConfig,
     classify_failure,
@@ -213,7 +214,14 @@ def _cmd_submit(args: argparse.Namespace) -> int:
             print(f"  [dry-run plan] {tier} ({ACCELERATOR_SPECS[tier]['vram_gb']}GB): extra_args={extra} cmd={raw_cmd}", flush=True)
         return 0
 
-    for rnd in range(1, args.max_rounds + 1):
+    stop_ev = threading.Event()
+    ledger_path = getattr(args, "ledger", None)
+    submit_strategy = getattr(args, "strategy", "conservative")
+    rnd = 0
+    while True:
+        if args.max_rounds > 0 and rnd >= args.max_rounds:
+            break
+        rnd += 1
         if args.min_balance > 0:
             acct = acct_adapter.query_live()
             if acct.cu_balance is not None and acct.cu_balance < args.min_balance:
@@ -223,6 +231,7 @@ def _cmd_submit(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 return 1
+        rounds_lbl = "∞" if args.max_rounds == 0 else str(args.max_rounds)
         for tier in list(candidates):
             if tier not in candidates:
                 continue
@@ -237,20 +246,61 @@ def _cmd_submit(args: argparse.Namespace) -> int:
                 "--env", f"COLAB_ACCELERATOR={tier}",
                 "--env", f"COLAB_VRAM_GB={int(spec['vram_gb'])}",
             ] + raw_cmd + extra
-            print(f"[colab-studio submit] Round {rnd}/{args.max_rounds}: Trying {tier} -> {' '.join(colab_argv)}", flush=True)
+            print(f"[colab-studio submit] Round {rnd}/{rounds_lbl}: Trying {tier} -> {' '.join(colab_argv)}", flush=True)
+            t0 = time.monotonic()
             try:
                 proc = subprocess.run(colab_argv, capture_output=True, text=True, env=env, timeout=args.timeout)
+                dur = round(time.monotonic() - t0, 3)
                 combined = f"{proc.stdout}\n{proc.stderr}"
                 sys.stdout.write(proc.stdout or "")
                 if proc.returncode == 0:
+                    try:
+                        record_allocation_event(
+                            requested_tier=tier,
+                            allocated_tier=tier,
+                            allocated_vram_gb=float(spec["vram_gb"]),
+                            outcome="success",
+                            source="submit",
+                            strategy=submit_strategy,
+                            duration_sec=dur,
+                            round_num=rnd,
+                            session_id=sess,
+                            note="submit succeeded",
+                            ledger_path=ledger_path,
+                        )
+                    except Exception:
+                        pass
                     print(f"[colab-studio submit] SUCCESS on {tier} ({sess})!", flush=True)
                     return 0
+                session_ready = "Creating session" in combined and "READY" in combined.upper()
                 outcome = classify_failure(
                     combined,
-                    session_was_ready=("Creating session" in combined and "READY" in combined.upper()),
+                    session_was_ready=session_ready,
                     exit_code=proc.returncode,
                     drop_on_oom=args.drop_on_oom,
                 )
+                ledger_out = (
+                    "rate_limited_429"
+                    if outcome == "rate_limit_backoff"
+                    else ("unavailable" if outcome == "capacity_retry" else "error")
+                )
+                snippet = combined.strip().splitlines()[-1][:160] if combined.strip() else f"rc={proc.returncode}"
+                try:
+                    record_allocation_event(
+                        requested_tier=tier,
+                        allocated_tier=tier if session_ready else None,
+                        allocated_vram_gb=float(spec["vram_gb"]) if session_ready else None,
+                        outcome=ledger_out,
+                        source="submit",
+                        strategy=submit_strategy,
+                        duration_sec=dur,
+                        round_num=rnd,
+                        session_id=sess,
+                        note=f"{outcome}: {snippet}",
+                        ledger_path=ledger_path,
+                    )
+                except Exception:
+                    pass
                 if outcome == "oom_escalate":
                     candidates, dropped = drop_tiers_up_to_vram(candidates, tier)
                     print(f"[colab-studio submit] OOM on {tier}; dropped <=VRAM tiers {dropped} -> remaining {candidates}", flush=True)
@@ -264,9 +314,27 @@ def _cmd_submit(args: argparse.Namespace) -> int:
                 if outcome in ("auth_fatal", "script_failed"):
                     sys.stderr.write(proc.stderr or "")
                     return proc.returncode or 1
+            except subprocess.TimeoutExpired:
+                try:
+                    record_allocation_event(
+                        requested_tier=tier,
+                        outcome="unavailable",
+                        source="submit",
+                        strategy=submit_strategy,
+                        duration_sec=round(time.monotonic() - t0, 3),
+                        round_num=rnd,
+                        session_id=sess,
+                        note=f"submit timeout ({args.timeout}s)",
+                        ledger_path=ledger_path,
+                    )
+                except Exception:
+                    pass
             finally:
                 subprocess.run(["colab", "stop", "-s", sess], capture_output=True, text=True, env=env)
-        time.sleep(args.interval)
+        try:
+            stop_ev.wait(args.interval)
+        except KeyboardInterrupt:
+            return 130
     return 1
 
 
@@ -377,7 +445,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.subcmd == "demo":
-        hub = StudioTelemetryHub(job_name="demo-sft-grpo-a100", profile_arg="all", probe_colab=False)
+        hub = StudioTelemetryHub(job_name="demo-sft-grpo-a100", profile_arg="all", probe_colab=False, record_ledger=False)
         sim = DemoWorkloadSimulator(hub, tick_interval_s=args.tick)
         sim.populate_initial_history(steps=40)
         if args.export_only:
