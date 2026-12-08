@@ -505,6 +505,143 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         self.assertNotIn("NVIDIA A100-SXM4-40GB", md)
         self.assertIn("`未分配` (申请 `H100`)", md)
 
+    def test_12_brief_summary_noise_filter_sections_and_discovery(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from colab_studio.cli import main as cli_main
+        from colab_studio.collector import build_brief_snapshot, render_brief_report
+        from colab_studio.discovery import discover_jobs, register_job, resolve_target_job, unregister_job
+
+        # 1. Noise kv filtering, Stage progress list, compactness & drill-down sections
+        hub = StudioTelemetryHub(job_name="s2a-brief-test", probe_colab=False)
+        sample_lines = [
+            "[audit-orch 2026-12-07 12:29:18] ================ Stage 2: G4 96GB Profile + 20-Min Long ================",
+            "indent=2 camera_heights=256 camera_widths=256 version=3.2 s2a_warmup=1 tf_enable_onednn_opts=0",
+            "[audit-orch 2026-12-07 13:55:35] ================ Stage 3: A100 40GB LLM NCU + 20-Min Long ================",
+            "p99_ms=680.5 obs_age_ms=890 stalls=12",
+            "[audit-orch 2026-12-08 01:36:21] ================ Stage 1: H100 80GB Full Suite ================",
+            "[audit-orch 2026-12-08 04:28:14] [Phase2:H100] Alloc round 37/40 | balance=840.37 CU | active=0",
+            "[audit-orch 2026-12-08 04:31:27] H100 unavailable in round 37: capacity temporarily unavailable",
+        ]
+        for ln in sample_lines:
+            hub.feed_line(ln)
+        snap = hub.snapshot()
+
+        brief_md = render_brief_report(snap)
+        # Compact low-token budget (~150-250 tokens -> well under 800 chars)
+        self.assertLess(len(brief_md), 800)
+        self.assertIn("Stage 2", brief_md)
+        self.assertIn("Stage 3", brief_md)
+        self.assertIn("Stage 1", brief_md)
+        self.assertIn("阶段 (2/3)", brief_md)
+        self.assertIn("37/40", brief_md)
+        # Core catalog metrics kept; noise kv metrics filtered out by default
+        self.assertIn("p99_ms=680.5ms", brief_md)
+        self.assertIn("obs_age_ms=890ms", brief_md)
+        self.assertNotIn("camera_heights", brief_md)
+        self.assertNotIn("indent=", brief_md)
+        self.assertIn("--all-metrics", brief_md)
+
+        # `--all-metrics` expands filtered keys
+        brief_all = render_brief_report(snap, all_metrics=True)
+        self.assertIn("camera_heights=", brief_all)
+        self.assertIn("indent=", brief_all)
+
+        # Brief JSON omits heavy 400-point series & log_tail unless requested
+        brief_json = build_brief_snapshot(snap)
+        self.assertNotIn("hw_series", brief_json)
+        self.assertNotIn("log_tail", brief_json)
+        self.assertGreaterEqual(brief_json["omitted_noise_metrics"], 5)
+        self.assertIn("p99_ms", brief_json["metrics"])
+        self.assertNotIn("camera_heights", brief_json["metrics"])
+
+        # Drill-down sections: logs, metrics, diagnostics, tail
+        md_logs = render_brief_report(snap, section="logs", tail=2)
+        self.assertIn("最近日志 (`tail=2`)", md_logs)
+        self.assertIn("H100 unavailable in round 37", md_logs)
+        md_metrics = render_brief_report(snap, section="metrics")
+        self.assertIn("指标详情 (`--section metrics`)", md_metrics)
+        self.assertIn("`p99_ms`", md_metrics)
+        md_diag = render_brief_report(snap, section="diagnostics")
+        self.assertIn("诊断详情 (`--section diagnostics`)", md_diag)
+
+        # 2. Local job registry + process scan + conversation UUID discovery (no real `ps`/`colab` CLI)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reg_path = root / "jobs.json"
+            log_a = root / "train_alpha.log"
+            log_b = root / "orchestrator_phase2_upgrade.log"
+            log_a.write_text("\n".join(sample_lines) + "\n", encoding="utf-8")
+            log_b.write_text("\n".join(sample_lines) + "\n", encoding="utf-8")
+
+            import os as _os
+            register_job(
+                job_name="alpha-train",
+                log_path=log_a,
+                mode="serve",
+                host="127.0.0.1",
+                port=8765,
+                pid=_os.getpid(),
+                registry_path=reg_path,
+            )
+            fake_ps = [
+                f"97220 zsh -c python3 -u /tmp/run_phase2_upgrade_suite.py 2>&1 | tee -a {log_b}",
+            ]
+            # Find by keyword matches process log
+            hit_kw = resolve_target_job("phase2", registry_path=reg_path, process_lines=fake_ps)
+            self.assertIsNotNone(hit_kw)
+            self.assertEqual(Path(hit_kw["log_path"]).resolve(), log_b.resolve())
+
+            # Find by registry job_name
+            hit_reg = resolve_target_job("alpha-train", registry_path=reg_path, process_lines=fake_ps)
+            self.assertIsNotNone(hit_reg)
+            self.assertEqual(Path(hit_reg["log_path"]).resolve(), log_a.resolve())
+
+            # Conversation UUID lookup via brain transcript tail
+            conv_id = "2bdfc52c-6aa4-46b5-933d-22010bb2ca13"
+            tpath = root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_text(
+                json.dumps({"content": f"python3 run.py 2>&1 | tee -a {log_b}"}) + "\n",
+                encoding="utf-8",
+            )
+            hit_conv = resolve_target_job(conv_id, registry_path=reg_path, process_lines=[], brain_root=root)
+            self.assertIsNotNone(hit_conv)
+            self.assertEqual(Path(hit_conv["log_path"]).resolve(), log_b.resolve())
+
+            all_found = discover_jobs(registry_path=reg_path, process_lines=fake_ps)
+            self.assertEqual(len(all_found), 2)
+            unregister_job(pid=_os.getpid(), registry_path=reg_path)
+
+            # 3. CLI `once --brief` & `status` (using temp registry via COLAB_STUDIO_REGISTRY)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([
+                    "once", "--no-colab", "--brief", "--log", str(log_b), "--tail", "2",
+                ])
+            self.assertEqual(rc, 0)
+            cli_out = buf.getvalue()
+            self.assertIn("阶段 (2/3)", cli_out)
+            self.assertIn("最近日志 (`tail=2`)", cli_out)
+
+            # 4. MCP `get_colab_status` with `brief=True` returns compact structuredContent
+            mcp = ColabStudioMcpServer(data_dir=root / "mcp_data")
+            mcp.hub.probe_colab = False
+            res = mcp.handle_rpc({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_colab_status",
+                    "arguments": {"log_path": str(log_b), "brief": True, "section": "metrics"},
+                },
+            })
+            sc = res["result"]["structuredContent"]
+            self.assertNotIn("hw_series", sc)
+            self.assertIn("metrics_detail", sc)
+            self.assertIn("p99_ms", sc["metrics_detail"])
+            self.assertNotIn("camera_heights", sc["metrics_detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

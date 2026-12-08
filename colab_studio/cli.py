@@ -8,7 +8,8 @@ Subcommands:
   - `run`     : Zero-code wrapper around ANY command + live Web Observatory
   - `serve`   : Attach live Web Observatory (:8765) to an existing log / Colab session
   - `watch`   : Live terminal dashboard (ANSI + ASCII sparklines + diagnostics)
-  - `once`    : Single structured Markdown or JSON snapshot (+ optional `--export-html`)
+  - `once`    : Single structured Markdown or JSON snapshot (+ `--brief` / `--export-html`)
+  - `status`  : Agent-friendly low-token summary with local job auto-discovery (`--auto` / `--find`)
   - `sniper`  : Background auto-queue GPU polling with 429 backoff & 4m Keep-Alive
   - `submit`  : Multi-tier fault-tolerant job submitter with `--drop-on-oom` escalation
   - `bundle`  : Compile portable single-file `dist/colab_studio_single.py`
@@ -29,8 +30,14 @@ from typing import List, Optional, Sequence
 from .account import ColabAccountAdapter, build_subprocess_env
 from .bundler import build_single_file_bundle
 from .catalog import ACCELERATOR_SPECS, load_custom_catalog, render_catalog_output
-from .collector import StudioTelemetryHub, render_markdown_report
+from .collector import (
+    StudioTelemetryHub,
+    build_brief_snapshot,
+    render_brief_report,
+    render_markdown_report,
+)
 from .demo import DemoWorkloadSimulator
+from .discovery import register_job, resolve_target_job, unregister_job
 from .orchestrator import (
     SniperConfig,
     classify_failure,
@@ -45,6 +52,8 @@ from .ui.renderer import render_studio_html
 def _add_common_obs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", default=None, help="Display name for this job")
     p.add_argument("--log", type=Path, default=None, help="Log file to tail incrementally")
+    p.add_argument("--auto", action="store_true", help="Auto-discover active local job/log from registry & processes")
+    p.add_argument("--find", default=None, help="Find active local job/log by keyword, job name, PID, or conversation ID")
     p.add_argument("--status-json", type=Path, default=None, help="Optional status.json to merge")
     p.add_argument("--bridge-json", type=Path, default=None, help="Optional agy-colab-panel bridge.json path to sync")
     p.add_argument("--live-dir", type=Path, default=None, help="Optional directory to persist status.json & STATUS.md")
@@ -56,6 +65,25 @@ def _add_common_obs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--probe-gpu", action="store_true", help="Run lightweight piggyback `nvidia-smi` on active Colab session")
     p.add_argument("--probe-local-hw", action="store_true", help="Poll local machine `nvidia-smi`")
     p.add_argument("--colab-interval", type=float, default=25.0, help="Seconds between Colab CLI checks")
+
+
+def _apply_discovery_to_args(args: argparse.Namespace, *, default_auto: bool = False) -> bool:
+    if getattr(args, "log", None):
+        return True
+    query = getattr(args, "find", None)
+    want_auto = bool(getattr(args, "auto", False) or default_auto)
+    if not query and not want_auto:
+        return True
+    hit = resolve_target_job(query=query)
+    if hit and hit.get("log_path"):
+        args.log = Path(hit["log_path"])
+        if not getattr(args, "name", None):
+            args.name = hit.get("job_name") or args.log.stem
+        return True
+    if query:
+        print(f"[colab-studio] No matching local job/log found for query: {query}", file=sys.stderr)
+        return False
+    return True
 
 
 def _build_hub_from_args(args: argparse.Namespace, default_name: str = "colab-studio") -> StudioTelemetryHub:
@@ -95,6 +123,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     hub = _build_hub_from_args(args, default_name=job_name)
     hub.attach_command(" ".join(cmd))
+    register_job(
+        job_name=job_name,
+        log_path=args.log,
+        mode="run",
+        command=" ".join(cmd),
+        host=None if args.no_web else args.host,
+        port=None if args.no_web else args.port,
+    )
 
     srv = None
     srv_started = False
@@ -136,6 +172,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 pass
         return rc
     finally:
+        unregister_job()
         if srv:
             if srv_started:
                 srv.shutdown()
@@ -265,10 +302,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_watch.add_argument("--interval", type=int, default=8)
 
     # 5. once
-    p_once = sub.add_parser("once", help="Emit single Markdown or JSON snapshot (+ optional standalone HTML)")
+    p_once = sub.add_parser("once", help="Emit single Markdown or JSON snapshot (+ `--brief` / `--export-html`)")
     _add_common_obs_args(p_once)
     p_once.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_once.add_argument("--brief", action="store_true", help="Emit low-token (~150-250 tokens) Agent summary")
+    p_once.add_argument("--all-metrics", action="store_true", help="Include unknown kv metrics in brief output")
+    p_once.add_argument("--section", choices=["logs", "metrics", "diagnostics"], default=None, help="Drill-down section")
+    p_once.add_argument("--tail", type=int, default=0, help="Include last N log lines")
     p_once.add_argument("--export-html", type=Path, default=None)
+
+    # 5b. status (ergonomic low-token Agent summary + auto-discovery)
+    p_status = sub.add_parser("status", help="Low-token Agent status summary with auto-discovery")
+    _add_common_obs_args(p_status)
+    p_status.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_status.add_argument("--full", action="store_true", help="Emit full report instead of low-token brief summary")
+    p_status.add_argument("--all-metrics", action="store_true", help="Include unknown kv metrics")
+    p_status.add_argument("--section", choices=["logs", "metrics", "diagnostics"], default=None, help="Drill-down section")
+    p_status.add_argument("--tail", type=int, default=0, help="Include last N log lines")
 
     # 6. run
     p_run = sub.add_parser("run", help="Wrap ANY command with zero code changes + live Web Observatory")
@@ -369,17 +419,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(st, ensure_ascii=False, indent=2))
         return 0 if st["state"] == "ACQUIRED" else 1
 
+    if not _apply_discovery_to_args(args, default_auto=(args.subcmd == "status")):
+        return 1
+
     hub = _build_hub_from_args(args)
-    if args.subcmd == "once":
+    if args.subcmd in ("once", "status"):
         snap = hub.snapshot(force_colab=not args.no_colab)
-        if args.export_html:
+        if getattr(args, "export_html", None):
             args.export_html.parent.mkdir(parents=True, exist_ok=True)
             args.export_html.write_text(
                 render_studio_html(snap, live_http=False, custom_catalog=hub.custom_catalog),
                 encoding="utf-8",
             )
             print(f"[colab-studio] Exported HTML -> {args.export_html}", file=sys.stderr, flush=True)
-        print(json.dumps(snap, ensure_ascii=False, indent=2) if args.format == "json" else render_markdown_report(snap))
+        use_brief = (
+            (args.subcmd == "status" and not args.full)
+            or bool(getattr(args, "brief", False))
+            or bool(getattr(args, "section", None))
+            or int(getattr(args, "tail", 0) or 0) > 0
+        )
+        if use_brief:
+            if args.format == "json":
+                payload = build_brief_snapshot(
+                    snap,
+                    all_metrics=bool(args.all_metrics),
+                    section=args.section,
+                    tail=max(0, int(args.tail or 0)),
+                    custom_catalog=hub.custom_catalog,
+                )
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(render_brief_report(
+                    snap,
+                    all_metrics=bool(args.all_metrics),
+                    section=args.section,
+                    tail=max(0, int(args.tail or 0)),
+                    custom_catalog=hub.custom_catalog,
+                ))
+        else:
+            print(json.dumps(snap, ensure_ascii=False, indent=2) if args.format == "json" else render_markdown_report(snap))
         return 0
 
     if args.subcmd == "watch":
@@ -395,6 +473,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
     if args.subcmd == "serve":
+        register_job(
+            job_name=hub.job_name,
+            log_path=args.log,
+            mode="serve",
+            host=args.host,
+            port=args.port,
+        )
         srv = create_http_server(hub, host=args.host, port=args.port, refresh_s=args.refresh)
         print(f"[colab-studio] Live Observatory running at http://{args.host}:{args.port}/ (Ctrl+C to exit)", flush=True)
         try:
@@ -402,6 +487,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            unregister_job()
             srv.server_close()
         return 0
 

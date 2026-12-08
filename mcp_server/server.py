@@ -29,8 +29,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from colab_studio import __version__  # noqa: E402
 from colab_studio.catalog import render_catalog_output  # noqa: E402
-from colab_studio.collector import StudioTelemetryHub, render_markdown_report  # noqa: E402
+from colab_studio.collector import (  # noqa: E402
+    StudioTelemetryHub,
+    build_brief_snapshot,
+    render_brief_report,
+    render_markdown_report,
+)
 from colab_studio.demo import DemoWorkloadSimulator  # noqa: E402
+from colab_studio.discovery import resolve_target_job  # noqa: E402
 from colab_studio.server import dispatch_studio_action  # noqa: E402
 from colab_studio.ui.renderer import render_studio_html  # noqa: E402
 
@@ -117,6 +123,16 @@ class ColabStudioMcpServer:
                     "type": "object",
                     "properties": {
                         "log_path": {"type": "string", "description": "Optional log file path to attach/parse"},
+                        "auto": {"type": "boolean", "description": "Auto-discover active local job/log from registry & processes"},
+                        "find": {"type": "string", "description": "Find active local job/log by keyword, job name, PID, or conversation ID"},
+                        "brief": {"type": "boolean", "description": "Return low-token (~150-250 tokens) Agent summary instead of full snapshot"},
+                        "all_metrics": {"type": "boolean", "description": "Include unknown kv metrics when brief=true"},
+                        "section": {
+                            "type": "string",
+                            "enum": ["logs", "metrics", "diagnostics"],
+                            "description": "Optional progressive drill-down section",
+                        },
+                        "tail": {"type": "integer", "description": "Optional number of recent log lines to include"},
                         "probe_remote_gpu": {"type": "boolean", "description": "Whether to run lightweight piggyback nvidia-smi on active session"},
                     },
                 },
@@ -244,9 +260,40 @@ class ColabStudioMcpServer:
             }
 
         if name == "get_colab_status":
+            if not args.get("log_path") and (args.get("find") or args.get("auto")):
+                hit = resolve_target_job(query=str(args["find"]) if args.get("find") else None)
+                if hit and hit.get("log_path"):
+                    lp = Path(hit["log_path"])
+                    if self.hub.log_path != lp:
+                        self.hub.log_path = lp
+                        self.hub._log_offset = 0
+                        self.hub.job_name = hit.get("job_name") or lp.stem
             if "probe_remote_gpu" in args:
                 self.hub.probe_remote_gpu = bool(args["probe_remote_gpu"])
             snap = self.hub.snapshot(force_colab=self.hub.probe_colab)
+            section = str(args["section"]) if args.get("section") in ("logs", "metrics", "diagnostics") else None
+            tail = max(0, int(args.get("tail") or 0))
+            all_metrics = bool(args.get("all_metrics", False))
+            if args.get("brief") or section or tail > 0:
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": render_brief_report(
+                            snap,
+                            all_metrics=all_metrics,
+                            section=section,
+                            tail=tail,
+                            custom_catalog=self.hub.custom_catalog,
+                        ),
+                    }],
+                    "structuredContent": build_brief_snapshot(
+                        snap,
+                        all_metrics=all_metrics,
+                        section=section,
+                        tail=tail,
+                        custom_catalog=self.hub.custom_catalog,
+                    ),
+                }
             return {
                 "content": [{"type": "text", "text": render_markdown_report(snap)}],
                 "structuredContent": snap,

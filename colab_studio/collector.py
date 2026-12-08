@@ -807,3 +807,262 @@ def render_markdown_report(snap: Dict[str, Any]) -> str:
         f"> _Inspired by & compatible (`bridge.json`) with [cyscjl/agy-colab-panel]({UPSTREAM_ATTRIBUTION['upstream_url']})_",
     ])
     return "\n".join(lines)
+
+
+def _select_brief_metrics(
+    snap: Dict[str, Any],
+    *,
+    all_metrics: bool = False,
+    custom_catalog: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> tuple[Dict[str, List[Dict[str, Any]]], int]:
+    """Filter raw metrics to Catalog-known + pinned keys unless `all_metrics=True`."""
+    raw_metrics = snap.get("metrics") or {}
+    pinned = set(snap.get("pinned_metrics") or [])
+    known = set(METRIC_CATALOG.keys())
+    if custom_catalog:
+        known.update(custom_catalog.keys())
+
+    selected: Dict[str, List[Dict[str, Any]]] = {}
+    omitted = 0
+    for mk, pts in raw_metrics.items():
+        if not pts:
+            continue
+        if all_metrics or mk in known or mk in pinned:
+            selected[mk] = pts
+        else:
+            omitted += 1
+    return selected, omitted
+
+
+def build_brief_snapshot(
+    snap: Dict[str, Any],
+    *,
+    all_metrics: bool = False,
+    section: Optional[str] = None,
+    tail: int = 0,
+    custom_catalog: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build a low-token structured summary snapshot (~150-250 tokens) with optional drill-down."""
+    g = snap.get("gpu") or {}
+    a = snap.get("account") or {}
+    r = snap.get("runtime") or {}
+    stages = snap.get("stages") or []
+    diags = snap.get("diagnostics") or []
+    selected_metrics, omitted_noise = _select_brief_metrics(
+        snap, all_metrics=all_metrics, custom_catalog=custom_catalog,
+    )
+
+    latest_metrics: Dict[str, Any] = {}
+    for mk, pts in selected_metrics.items():
+        vals = [p["y"] for p in pts if p.get("y") is not None]
+        if vals:
+            latest_metrics[mk] = vals[-1]
+
+    brief: Dict[str, Any] = {
+        "job_name": snap.get("job_name"),
+        "log_path": snap.get("log_path"),
+        "updated_at": snap.get("updated_at"),
+        "status": {
+            "allocation_state": g.get("allocation_state", "NO_GPU"),
+            "has_gpu": bool(g.get("has_gpu")),
+            "gpu_model": g.get("actual_model") if g.get("has_gpu") else None,
+            "requested_tier": g.get("requested_tier"),
+            "session_name": g.get("session_name"),
+            "alloc_round": g.get("alloc_round"),
+            "alloc_max_rounds": g.get("alloc_max_rounds"),
+            "active_sessions": a.get("active_sessions", 0),
+            "tier": a.get("tier", "UNKNOWN"),
+            "cu_balance": a.get("cu_balance"),
+            "cu_burn_rate_per_hr": a.get("cu_burn_rate_per_hr"),
+            "runtime_status": r.get("status", "IDLE"),
+            "current_stage": r.get("current_stage"),
+            "current_task": r.get("current_task"),
+            "progress_pct": r.get("progress_pct"),
+            "heartbeat_health": r.get("heartbeat_health", "UNKNOWN"),
+            "heartbeat_age_s": r.get("heartbeat_age_s"),
+            "error_count": r.get("error_count", 0),
+        },
+        "stages": [
+            {"id": s.get("id"), "name": s.get("name"), "status": s.get("status")}
+            for s in stages
+        ],
+        "metrics": latest_metrics,
+        "omitted_noise_metrics": omitted_noise,
+        "diagnostics": [
+            {"id": d.get("id"), "severity": d.get("severity"), "title": d.get("title")}
+            for d in diags
+        ],
+    }
+
+    if g.get("has_gpu"):
+        hw_latest = {
+            k: g.get(k)
+            for k in ("vram_used_gb", "vram_total_gb", "vram_alloc_pct", "gpu_util_pct", "mem_util_pct", "power_w", "power_tdp_pct", "temp_c")
+            if g.get(k) is not None
+        }
+        if hw_latest:
+            brief["hardware"] = hw_latest
+
+    if section == "logs" or tail > 0:
+        n_tail = tail if tail > 0 else 15
+        brief["log_tail"] = list(snap.get("log_tail") or [])[-n_tail:]
+
+    if section == "metrics":
+        details: Dict[str, Any] = {}
+        for mk, pts in selected_metrics.items():
+            vals = [float(p["y"]) for p in pts if p.get("y") is not None]
+            if vals:
+                meta = get_metric_meta(mk, custom_catalog)
+                details[mk] = {
+                    "min": round(min(vals), 4),
+                    "last": round(vals[-1], 4),
+                    "max": round(max(vals), 4),
+                    "n": len(vals),
+                    "unit": meta.get("unit", ""),
+                    "sparkline": ascii_sparkline(vals),
+                }
+        brief["metrics_detail"] = details
+
+    if section == "diagnostics":
+        brief["diagnostics"] = list(diags)
+
+    return brief
+
+
+def render_brief_report(
+    snap: Dict[str, Any],
+    *,
+    all_metrics: bool = False,
+    section: Optional[str] = None,
+    tail: int = 0,
+    custom_catalog: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
+    """Render an Agent-friendly ~150-250 token status summary with optional drill-down."""
+    g = snap.get("gpu") or {}
+    a = snap.get("account") or {}
+    r = snap.get("runtime") or {}
+    stages = snap.get("stages") or []
+    diags = snap.get("diagnostics") or []
+    selected_metrics, omitted_noise = _select_brief_metrics(
+        snap, all_metrics=all_metrics, custom_catalog=custom_catalog,
+    )
+
+    state_short = {
+        "ALLOCATED_RUNNING": "🟢 运行中",
+        "ALLOCATED_IDLE": "🔵 空闲有卡",
+        "QUEUING": "🟡 排队抢卡",
+        "NO_GPU": "⚪ 无卡",
+        "STOPPED": "⚪ 已释放",
+        "STALE_UNKNOWN": "🔴 心跳超时",
+        "ERROR_ABORTED": "🔴 异常中止",
+    }.get(g.get("allocation_state", "NO_GPU"), str(g.get("allocation_state", "NO_GPU")))
+
+    if g.get("allocation_state") == "QUEUING" and g.get("alloc_round"):
+        state_short += f" ({g['alloc_round']}/{g.get('alloc_max_rounds', '?')}轮)"
+
+    model_str = (g.get("actual_model") or g.get("requested_tier") or "未分配") if g.get("has_gpu") else "未分配"
+    req_str = f" (申请 {g['requested_tier']})" if g.get("requested_tier") else ""
+    cu_str = f"{a['cu_balance']:.2f} CU" if a.get("cu_balance") is not None else "—"
+    tier_str = f"{a.get('tier', 'UNKNOWN')} {cu_str}" if a.get("tier") and a.get("tier") != "UNKNOWN" else cu_str
+
+    core_parts = [
+        f"⚡ `{snap.get('job_name')}`",
+        state_short,
+        f"卡: `{model_str}`{req_str}",
+        f"会话: `{a.get('active_sessions', 0)}`",
+        f"余额: `{tier_str}`",
+        f"运行: `{r.get('status', 'IDLE')}` · 心跳 `{r.get('heartbeat_health', 'UNKNOWN')}`",
+    ]
+    if g.get("has_gpu"):
+        hw_bits = []
+        if g.get("gpu_util_pct") is not None:
+            hw_bits.append(f"GPU {g['gpu_util_pct']}%")
+        if g.get("power_tdp_pct") is not None:
+            hw_bits.append(f"TDP {g['power_tdp_pct']}%")
+        if g.get("vram_alloc_pct") is not None:
+            hw_bits.append(f"VRAM {g['vram_alloc_pct']}%")
+        if hw_bits:
+            core_parts.append(" / ".join(hw_bits))
+
+    lines = [" | ".join(core_parts)]
+
+    if stages:
+        done_cnt = sum(1 for s in stages if s.get("status") == "DONE")
+        st_items = []
+        for s in stages:
+            icon = "✅" if s.get("status") == "DONE" else ("🟡" if g.get("allocation_state") == "QUEUING" else "🔵")
+            sname = str(s.get("name") or s.get("id") or "")
+            if len(sname) > 42:
+                sname = sname[:39] + "..."
+            st_items.append(f"{icon} {sname}")
+        lines.append(f"- **阶段 ({done_cnt}/{len(stages)})**：" + " · ".join(st_items))
+    elif r.get("current_stage"):
+        lines.append(f"- **阶段**：`{r['current_stage']}`")
+
+    task_bits = []
+    if r.get("current_task"):
+        task_bits.append(str(r["current_task"])[:100])
+    if r.get("progress_pct") is not None and g.get("allocation_state") != "QUEUING":
+        task_bits.append(f"进度 {r['progress_pct']}%")
+    if r.get("error_count"):
+        task_bits.append(f"日志错误计数 {r['error_count']}")
+    if task_bits:
+        lines.append(f"- **当前**：" + " | ".join(task_bits))
+
+    if selected_metrics:
+        m_items = []
+        for mk, pts in selected_metrics.items():
+            vals = [float(p["y"]) for p in pts if p.get("y") is not None]
+            if not vals:
+                continue
+            unit = get_metric_meta(mk, custom_catalog).get("unit", "")
+            m_items.append(f"`{mk}={vals[-1]:.4g}{unit}`")
+        note = f"（已过滤 {omitted_noise} 项非核心键值，`--all-metrics` 可展开）" if omitted_noise > 0 else ""
+        lines.append(f"- **核心指标**：{' · '.join(m_items)}{note}")
+    elif omitted_noise > 0:
+        lines.append(f"- **核心指标**：无（已过滤 {omitted_noise} 项非核心键值，`--all-metrics` 可展开）")
+
+    if diags:
+        d_items = [
+            f"{'🔴' if d.get('severity') == 'critical' else '🟡'} `[{d.get('id')}]` {d.get('title')}"
+            for d in diags
+        ]
+        lines.append("- **告警**：" + "；".join(d_items))
+
+    # Optional progressive drill-down sections
+    if section == "metrics":
+        lines.append("")
+        lines.append("### 指标详情 (`--section metrics`)")
+        for mk, pts in selected_metrics.items():
+            vals = [float(p["y"]) for p in pts if p.get("y") is not None]
+            if vals:
+                u = get_metric_meta(mk, custom_catalog).get("unit", "")
+                lines.append(
+                    f"- `{mk}`: `{ascii_sparkline(vals)}` (min={min(vals):.4g}{u}, last={vals[-1]:.4g}{u}, max={max(vals):.4g}{u}, n={len(vals)})"
+                )
+        if not selected_metrics:
+            lines.append("- 无匹配指标")
+
+    if section == "diagnostics":
+        lines.append("")
+        lines.append("### 诊断详情 (`--section diagnostics`)")
+        if diags:
+            for d in diags:
+                icon = "🔴" if d.get("severity") == "critical" else ("🟡" if d.get("severity") == "warning" else "🔵")
+                lines.append(f"- {icon} **[{d.get('id')}] {d.get('title')}** — {d.get('action')}")
+        else:
+            lines.append("- 无活跃异常告警")
+
+    if section == "logs" or tail > 0:
+        n_tail = tail if tail > 0 else 15
+        tail_lines = list(snap.get("log_tail") or [])[-n_tail:]
+        lines.append("")
+        lines.append(f"### 最近日志 (`tail={len(tail_lines)}`)")
+        if tail_lines:
+            lines.append("```text")
+            lines.extend(tail_lines)
+            lines.append("```")
+        else:
+            lines.append("- 暂无日志行")
+
+    return "\n".join(lines)
