@@ -260,20 +260,28 @@ class ColabStudioMcpServer:
             }
 
         if name == "get_colab_status":
-            if not args.get("log_path") and (args.get("find") or args.get("auto")):
-                hit = resolve_target_job(query=str(args["find"]) if args.get("find") else None)
+            find_query = str(args.get("find") or "").strip()
+            if not args.get("log_path") and (find_query or args.get("auto")):
+                hit = resolve_target_job(query=find_query or None)
                 if hit and hit.get("log_path"):
                     lp = Path(hit["log_path"])
                     if self.hub.log_path != lp:
                         self.hub.log_path = lp
                         self.hub._log_offset = 0
                         self.hub.job_name = hit.get("job_name") or lp.stem
+                elif find_query:
+                    msg = f"No matching local job/log found for query: {find_query}"
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": msg}],
+                        "structuredContent": {"error": msg, "query": find_query},
+                    }
             if "probe_remote_gpu" in args:
                 self.hub.probe_remote_gpu = bool(args["probe_remote_gpu"])
-            snap = self.hub.snapshot(force_colab=self.hub.probe_colab)
             section = str(args["section"]) if args.get("section") in ("logs", "metrics", "diagnostics") else None
             tail = max(0, int(args.get("tail") or 0))
             all_metrics = bool(args.get("all_metrics", False))
+            snap = self.hub.snapshot(force_colab=self.hub.probe_colab, log_tail_limit=max(80, tail))
             if args.get("brief") or section or tail > 0:
                 return {
                     "content": [{

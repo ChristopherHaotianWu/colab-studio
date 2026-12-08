@@ -41,6 +41,15 @@ from .keepalive import DualStateKeepAliveScheduler
 from .orchestrator import SniperAndOrchestrator, SniperConfig
 
 _RE_STAGE = re.compile(r"={3,}\s*(Stage\s+\d+\s*:\s*.+?)\s*={3,}", re.I)
+_RE_STAGE_FAIL = re.compile(
+    r"\b(Stage\s+\d+)\b.*?(?:exited\s+with\s+rc\s*=\s*[1-9]\d*|\bFAILED\b)",
+    re.I,
+)
+_RE_STAGE_SKIP = re.compile(r"\b(Stage\s+\d+)\b.*?\bSKIPPED\b", re.I)
+_RE_SUITE_COMPLETE = re.compile(
+    r"\b(?:Suite|Pipeline|Workflow|All\s+stages)\s+COMPLETE(?:D)?\b!?",
+    re.I,
+)
 _RE_PROGRESS_FRAC = re.compile(r"\b(?:step|epoch|ep|iter|trial|update)\s*[=:]?\s*(\d+)\s*/\s*(\d+)\b", re.I)
 _RE_PROGRESS_PCT = re.compile(r"\b(\d{1,3}(?:\.\d+)?)\s*%")
 _RE_ALLOC_ROUND = re.compile(
@@ -246,7 +255,7 @@ class StudioTelemetryHub:
         self._cu_series: Deque[Dict[str, Any]] = collections.deque(maxlen=max_points)
         self._metrics: Dict[str, Deque[Dict[str, Any]]] = {}
         self._events: Deque[Dict[str, str]] = collections.deque(maxlen=100)
-        self._log_tail: Deque[str] = collections.deque(maxlen=160)
+        self._log_tail: Deque[str] = collections.deque(maxlen=500)
         self._started_epoch: float = time.time()
 
     def attach_command(self, cmd_str: str) -> None:
@@ -301,6 +310,24 @@ class StudioTelemetryHub:
         self._gpu["sm_clock_mhz"] = None
         self._gpu["throttle_reasons"] = None
         self._gpu["ecc_dbe"] = 0
+
+    def _reset_queuing_if_no_gpu_locked(self) -> None:
+        if not self._gpu.get("has_gpu"):
+            self._gpu["alloc_round"] = None
+            self._gpu["alloc_max_rounds"] = None
+            self._gpu["requested_tier"] = None
+            if self._gpu.get("allocation_state") == "QUEUING":
+                self._gpu["allocation_state"] = "NO_GPU"
+            cur_task = str(self._runtime.get("current_task") or "")
+            if cur_task.startswith("排队申请"):
+                self._runtime["current_task"] = None
+
+    def _find_stage_locked(self, raw_sid: str) -> Optional[Dict[str, Any]]:
+        norm = re.sub(r"\s+", " ", raw_sid.strip()).lower()
+        for k, st in self._stages.items():
+            if re.sub(r"\s+", " ", k.strip()).lower() == norm:
+                return st
+        return None
 
     def record_event(self, kind: str, message: str, ts: Optional[str] = None) -> None:
         with self._lock:
@@ -412,7 +439,7 @@ class StudioTelemetryHub:
             except Exception:
                 pass
 
-        # 3. Stage transitions
+        # 3. Stage transitions, failure/skip & suite completion
         m_st = _RE_STAGE.search(line)
         if m_st and "===" in line:
             st_title = m_st.group(1).strip()
@@ -423,7 +450,40 @@ class StudioTelemetryHub:
                         prev["status"] = "DONE"
                 self._stages[sid] = {"id": sid, "name": st_title, "status": "RUNNING"}
                 self._runtime["current_stage"] = st_title
+                self._reset_queuing_if_no_gpu_locked()
             self.record_event("stage", f"进入阶段 {st_title}", ts=stamp)
+        else:
+            m_sf = _RE_STAGE_FAIL.search(line)
+            if m_sf:
+                sid_raw = re.sub(r"\s+", " ", m_sf.group(1).strip())
+                with self._lock:
+                    existing = self._find_stage_locked(sid_raw)
+                    if existing is not None:
+                        existing["status"] = "FAILED"
+                    else:
+                        self._stages[sid_raw] = {"id": sid_raw, "name": sid_raw, "status": "FAILED"}
+                    self._reset_queuing_if_no_gpu_locked()
+                self.record_event("stage_failed", f"阶段失败 {sid_raw}", ts=stamp)
+            else:
+                m_sk = _RE_STAGE_SKIP.search(line)
+                if m_sk:
+                    sid_raw = re.sub(r"\s+", " ", m_sk.group(1).strip())
+                    with self._lock:
+                        existing = self._find_stage_locked(sid_raw)
+                        if existing is not None:
+                            existing["status"] = "SKIPPED"
+                        else:
+                            self._stages[sid_raw] = {"id": sid_raw, "name": sid_raw, "status": "SKIPPED"}
+                    self.record_event("stage_skipped", f"阶段跳过 {sid_raw}", ts=stamp)
+
+            if _RE_SUITE_COMPLETE.search(line):
+                with self._lock:
+                    for st in self._stages.values():
+                        if st.get("status") == "RUNNING":
+                            st["status"] = "DONE"
+                    self._runtime["status"] = "COMPLETED"
+                    self._reset_queuing_if_no_gpu_locked()
+                self.record_event("completed", f"编排完成: {line.strip()[:140]}", ts=stamp)
 
         # 4. Allocation queuing / session acquisition / teardown
         m_arp = _RE_ALLOC_ROUND_PREFIX.search(line)
@@ -645,7 +705,7 @@ class StudioTelemetryHub:
                 except Exception:
                     pass
 
-    def snapshot(self, force_colab: bool = False) -> Dict[str, Any]:
+    def snapshot(self, force_colab: bool = False, log_tail_limit: int = 80) -> Dict[str, Any]:
         self._refresh_inputs(force_colab=force_colab)
         with self._lock:
             hb_age = round(time.time() - self._last_heartbeat_epoch, 1) if self._last_heartbeat_epoch else None
@@ -680,6 +740,18 @@ class StudioTelemetryHub:
             rt_copy["heartbeat_age_s"] = hb_age
             rt_copy["heartbeat_health"] = hb_health
 
+            tail_cap = max(80, int(log_tail_limit or 80))
+            log_tail_out = list(self._log_tail)[-tail_cap:]
+            if tail_cap > len(self._log_tail) and self.log_path and self.log_path.exists():
+                try:
+                    with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        dq_tail: Deque[str] = collections.deque(
+                            (ln.rstrip("\r\n") for ln in fh if ln.strip()),
+                            maxlen=tail_cap,
+                        )
+                    log_tail_out = list(dq_tail)
+                except OSError:
+                    pass
             metrics_dict = {k: list(v) for k, v in self._metrics.items()}
             snap: Dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
@@ -702,7 +774,7 @@ class StudioTelemetryHub:
                 "cu_series": list(self._cu_series),
                 "metrics": metrics_dict,
                 "events": list(self._events),
-                "log_tail": list(self._log_tail)[-80:],
+                "log_tail": log_tail_out,
             }
 
         snap["diagnostics"] = evaluate_diagnostics(snap)
@@ -990,7 +1062,17 @@ def render_brief_report(
         done_cnt = sum(1 for s in stages if s.get("status") == "DONE")
         st_items = []
         for s in stages:
-            icon = "✅" if s.get("status") == "DONE" else ("🟡" if g.get("allocation_state") == "QUEUING" else "🔵")
+            st_val = s.get("status")
+            if st_val == "DONE":
+                icon = "✅"
+            elif st_val == "FAILED":
+                icon = "❌"
+            elif st_val == "SKIPPED":
+                icon = "⏭️"
+            elif g.get("allocation_state") == "QUEUING":
+                icon = "🟡"
+            else:
+                icon = "🔵"
             sname = str(s.get("name") or s.get("id") or "")
             if len(sname) > 42:
                 sname = sname[:39] + "..."

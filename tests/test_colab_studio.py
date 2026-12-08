@@ -1,10 +1,12 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.request
 from pathlib import Path
 
@@ -33,6 +35,18 @@ from mcp_server.server import APP_URI, ColabStudioMcpServer  # noqa: E402
 
 
 class TestColabStudioEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self._reg_tmpdir = tempfile.TemporaryDirectory()
+        self._reg_patch = unittest.mock.patch.dict(
+            os.environ,
+            {"COLAB_STUDIO_REGISTRY": str(Path(self._reg_tmpdir.name) / "jobs.json")},
+        )
+        self._reg_patch.start()
+
+    def tearDown(self) -> None:
+        self._reg_patch.stop()
+        self._reg_tmpdir.cleanup()
+
     def test_01_catalog_and_upstream_attribution(self) -> None:
         self.assertEqual(UPSTREAM_ATTRIBUTION["inspired_by"], "cyscjl/agy-colab-panel")
         cat = json.loads(render_catalog_output("json"))
@@ -442,7 +456,8 @@ class TestColabStudioEndToEnd(unittest.TestCase):
 
         # 5. CLI `run` with missing binary returns 127 cleanly instead of raising FileNotFoundError
         with tempfile.TemporaryDirectory() as td:
-            rc = cli_main(["run", "--no-colab", "--no-web", "--log-dir", td, "--", "nonexistent_cmd_colab_studio_xyz"])
+            with unittest.mock.patch.dict(os.environ, {"COLAB_STUDIO_REGISTRY": str(Path(td) / "jobs.json")}):
+                rc = cli_main(["run", "--no-colab", "--no-web", "--log-dir", td, "--", "nonexistent_cmd_colab_studio_xyz"])
             self.assertEqual(rc, 127)
 
     def test_11_empty_sessions_error_and_queuing_clears_stale_gpu(self) -> None:
@@ -641,6 +656,157 @@ class TestColabStudioEndToEnd(unittest.TestCase):
             self.assertIn("metrics_detail", sc)
             self.assertIn("p99_ms", sc["metrics_detail"])
             self.assertNotIn("camera_heights", sc["metrics_detail"])
+
+    def test_13_review_regression_stage_discovery_cli_mcp(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from colab_studio.cli import main as cli_main
+        from colab_studio.collector import render_brief_report
+        from colab_studio.discovery import discover_jobs, parse_process_lines, register_job, resolve_target_job
+
+        # 1. Stage failure (rc=1), SKIPPED, new-stage queuing reset, and Suite COMPLETE! terminal state
+        hub = StudioTelemetryHub(job_name="s2a-terminal", probe_colab=False)
+        for ln in (
+            "[audit-orch 2026-12-08 01:36:21] ================ Stage 1: H100 80GB Full Suite ================",
+            "[audit-orch 2026-12-08 04:42:29] [Phase2:H100] Alloc round 40/40 | balance=840.37 CU | active=0",
+            "[audit-orch 2026-12-08 04:47:13] WARNING: Stage 1: H100 80GB Full Suite exited with rc=1; continuing to remaining stages",
+            "[audit-orch 2026-12-08 04:47:13] ================ Stage 2: Optional Sanity Check ================",
+            "[audit-orch 2026-12-08 04:47:13] Stage 2 SKIPPED due to config",
+            "[audit-orch 2026-12-08 04:47:13] ================ Stage 7: Local 5-Tier Re-Aggregation ================",
+            "[audit-orch 2026-12-08 04:47:13] Phase-2 Pro+ Upgrade Suite COMPLETE!",
+        ):
+            hub.feed_line(ln)
+        snap = hub.snapshot()
+        st_by_id = {s["id"]: s["status"] for s in snap["stages"]}
+        self.assertEqual(st_by_id["Stage 1"], "FAILED")
+        self.assertEqual(st_by_id["Stage 2"], "SKIPPED")
+        self.assertEqual(st_by_id["Stage 7"], "DONE")
+        self.assertEqual(snap["runtime"]["status"], "COMPLETED")
+        self.assertEqual(snap["gpu"]["allocation_state"], "NO_GPU")
+        self.assertIsNone(snap["gpu"]["alloc_round"])
+        self.assertIsNone(snap["gpu"]["requested_tier"])
+        self.assertIsNone(snap["runtime"]["current_task"])
+
+        brief = render_brief_report(snap)
+        self.assertIn("阶段 (1/3)", brief)
+        self.assertIn("❌ Stage 1", brief)
+        self.assertIn("⏭️ Stage 2", brief)
+        self.assertIn("✅ Stage 7", brief)
+        self.assertNotIn("排队抢卡", brief)
+
+        # 2. Quoted paths, shell redirection (>, >>, &>), and system log filtering
+        parsed_ps = parse_process_lines([
+            '1001 python3 train.py --log "/tmp/dir with space/run_a.log"',
+            "1002 bash -c 'python3 run.py >> /tmp/run_b.log'",
+            "1003 python3 run.py &> '/tmp/run_c.log'",
+            "1004 /usr/sbin/syslogd --log /var/log/system.log",
+            "1005 /System/Library/CoreServices/Finder /Library/Logs/finder.log",
+        ], self_pid=999999)
+        found_paths = [p["log_path"] for p in parsed_ps]
+        self.assertEqual(found_paths, ["/tmp/dir with space/run_a.log", "/tmp/run_b.log", "/tmp/run_c.log"])
+
+        # 3. Short 8-hex UUID prefix lookup (newest mtime wins), alive=False default & merge promotion,
+        #    corrupted non-numeric pid tolerance, --tail > 80, CLI flag boundaries, and MCP find miss
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reg_path = root / "jobs.json"
+            big_log = root / "big_120.log"
+            big_log.write_text("\n".join(f"line_{i:03d}" for i in range(1, 121)) + "\n", encoding="utf-8")
+
+            # --tail 100 must NOT be capped at 80
+            buf_t = io.StringIO()
+            with redirect_stdout(buf_t):
+                rc_t = cli_main(["once", "--no-colab", "--brief", "--log", str(big_log), "--tail", "100"])
+            self.assertEqual(rc_t, 0)
+            out_t = buf_t.getvalue()
+            self.assertIn("最近日志 (`tail=100`)", out_t)
+            self.assertIn("line_021", out_t)
+            self.assertIn("line_120", out_t)
+
+            # CLI flag boundaries: `status --full --tail 2` and `once --tail 2` stay in full report mode
+            for argv in (
+                ["status", "--no-colab", "--full", "--log", str(big_log), "--tail", "2"],
+                ["once", "--no-colab", "--log", str(big_log), "--tail", "2"],
+            ):
+                buf_f = io.StringIO()
+                with redirect_stdout(buf_f):
+                    rc_f = cli_main(argv)
+                self.assertEqual(rc_f, 0)
+                self.assertIn("## ⚡ Colab Studio 实时状态", buf_f.getvalue())
+                self.assertIn("最近日志 (`tail=2`)", buf_f.getvalue())
+
+            # Short 8-hex prefix lookup + mtime ordering + alive=False vs merged alive=True
+            log_old = root / "old_run.log"
+            log_new = root / "new_run.log"
+            log_old.write_text("old\n", encoding="utf-8")
+            log_new.write_text("new\n", encoding="utf-8")
+            dir_old = root / "2bdfc52c-1111-46b5-933d-22010bb2ca13"
+            dir_new = root / "2bdfc52c-2222-46b5-933d-22010bb2ca13"
+            for d, lp in ((dir_old, log_old), (dir_new, log_new)):
+                tp = d / ".system_generated" / "logs" / "transcript.jsonl"
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_text(json.dumps({"content": f"python3 run.py 2>&1 | tee -a {lp}"}) + "\n", encoding="utf-8")
+            os.utime(dir_old, (1000, 1000))
+            os.utime(dir_new, (2000, 2000))
+
+            hit_short = resolve_target_job("2bdfc52c", registry_path=reg_path, process_lines=[], brain_root=root)
+            self.assertIsNotNone(hit_short)
+            self.assertEqual(Path(hit_short["log_path"]).resolve(), log_new.resolve())
+            self.assertFalse(hit_short["alive"])
+
+            hit_merged = resolve_target_job(
+                "2bdfc52c",
+                registry_path=reg_path,
+                process_lines=[f"43210 python3 run.py 2>&1 | tee -a {log_new}"],
+                brain_root=root,
+            )
+            self.assertIsNotNone(hit_merged)
+            self.assertTrue(hit_merged["alive"])
+
+            # Corrupted non-numeric pid & dead pid tolerance in jobs.json
+            reg_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "jobs": [
+                        {"job_name": "corrupt", "pid": "not-an-int", "log_path": str(log_old)},
+                        {"job_name": "dead", "pid": 99999999, "log_path": str(log_old)},
+                        {"job_name": "alive-job", "pid": os.getpid(), "log_path": str(log_new)},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            discovered = discover_jobs(registry_path=reg_path, process_lines=[])
+            self.assertEqual(len(discovered), 1)
+            self.assertEqual(discovered[0]["job_name"], "alive-job")
+
+            # `status --auto` & `status --find <nonexistent>`
+            with unittest.mock.patch.dict(os.environ, {"COLAB_STUDIO_REGISTRY": str(reg_path)}):
+                with unittest.mock.patch("colab_studio.discovery.scan_running_processes", return_value=[]):
+                    buf_auto = io.StringIO()
+                    with redirect_stdout(buf_auto):
+                        rc_auto = cli_main(["status", "--no-colab", "--auto"])
+                    self.assertEqual(rc_auto, 0)
+                    self.assertIn("alive-job", buf_auto.getvalue())
+
+                    buf_err = io.StringIO()
+                    with redirect_stderr(buf_err):
+                        rc_miss = cli_main(["status", "--no-colab", "--find", "nonexistent_xyz_999"])
+                    self.assertEqual(rc_miss, 1)
+                    self.assertIn("No matching local job/log found", buf_err.getvalue())
+
+                    # MCP `get_colab_status` with unmatched `find` must return isError=True (never fall back)
+                    mcp = ColabStudioMcpServer(data_dir=root / "mcp_err_test")
+                    mcp.hub.probe_colab = False
+                    mcp.hub.log_path = log_new
+                    mcp.hub.job_name = "previously-bound"
+                    res_miss = mcp.handle_rpc({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "tools/call",
+                        "params": {"name": "get_colab_status", "arguments": {"find": "nonexistent_xyz_999"}},
+                    })
+                    self.assertTrue(res_miss["result"].get("isError"))
+                    self.assertIn("nonexistent_xyz_999", res_miss["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

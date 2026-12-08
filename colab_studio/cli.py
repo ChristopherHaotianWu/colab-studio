@@ -424,7 +424,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     hub = _build_hub_from_args(args)
     if args.subcmd in ("once", "status"):
-        snap = hub.snapshot(force_colab=not args.no_colab)
+        tail_n = max(0, int(getattr(args, "tail", 0) or 0))
+        snap = hub.snapshot(force_colab=not args.no_colab, log_tail_limit=max(80, tail_n))
         if getattr(args, "export_html", None):
             args.export_html.parent.mkdir(parents=True, exist_ok=True)
             args.export_html.write_text(
@@ -433,10 +434,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(f"[colab-studio] Exported HTML -> {args.export_html}", file=sys.stderr, flush=True)
         use_brief = (
-            (args.subcmd == "status" and not args.full)
-            or bool(getattr(args, "brief", False))
-            or bool(getattr(args, "section", None))
-            or int(getattr(args, "tail", 0) or 0) > 0
+            (args.subcmd == "status" and not bool(args.full))
+            or (args.subcmd == "once" and (bool(getattr(args, "brief", False)) or bool(getattr(args, "section", None))))
         )
         if use_brief:
             if args.format == "json":
@@ -444,7 +443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     snap,
                     all_metrics=bool(args.all_metrics),
                     section=args.section,
-                    tail=max(0, int(args.tail or 0)),
+                    tail=tail_n,
                     custom_catalog=hub.custom_catalog,
                 )
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -453,11 +452,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     snap,
                     all_metrics=bool(args.all_metrics),
                     section=args.section,
-                    tail=max(0, int(args.tail or 0)),
+                    tail=tail_n,
                     custom_catalog=hub.custom_catalog,
                 ))
         else:
-            print(json.dumps(snap, ensure_ascii=False, indent=2) if args.format == "json" else render_markdown_report(snap))
+            if args.format == "json":
+                out_snap = dict(snap)
+                if tail_n > 0:
+                    out_snap["log_tail"] = list(snap.get("log_tail") or [])[-tail_n:]
+                print(json.dumps(out_snap, ensure_ascii=False, indent=2))
+            else:
+                md_out = render_markdown_report(snap)
+                if tail_n > 0:
+                    tail_lines = list(snap.get("log_tail") or [])[-tail_n:]
+                    tail_block = "\n".join(tail_lines) if tail_lines else "(暂无日志行)"
+                    md_out += f"\n\n### 最近日志 (`tail={len(tail_lines)}`)\n```text\n{tail_block}\n```"
+                print(md_out)
         return 0
 
     if args.subcmd == "watch":
