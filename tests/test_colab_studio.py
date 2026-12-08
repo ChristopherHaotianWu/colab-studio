@@ -297,11 +297,14 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         hub.keepalive.stop()
 
     def test_10_deadlock_safety_and_input_validation(self) -> None:
+        import http.client
         from colab_studio.cli import main as cli_main
-        from mcp_server.server import ColabStudioMcpServer
+        from colab_studio.server import MAX_ACTION_BODY_BYTES
+        from mcp_server.server import ColabStudioMcpServer, MAX_MCP_MESSAGE_BYTES
 
-        # 1. Repeated DualStateKeepAliveScheduler.start() must not self-deadlock
+        # 1. Repeated DualStateKeepAliveScheduler.start() must not self-deadlock (pulse_once mocked to avoid real colab CLI)
         ka = DualStateKeepAliveScheduler(interval_s=30.0)
+        ka.pulse_once = lambda execute_cli=True: ka.status()
         try:
             st1 = ka.start("sess-repeat-1")
             self.assertTrue(st1["enabled"])
@@ -327,8 +330,9 @@ class TestColabStudioEndToEnd(unittest.TestCase):
             orch.stop_sniper()
             orch._sniper_loop = orig_loop
 
-        # 3. HTTP POST /api/action validates non-object JSON & bad argument types with 400
+        # 3. HTTP POST /api/action validates non-object JSON, bad types, string candidates, and Content-Length cap
         hub = StudioTelemetryHub(job_name="validation-test", probe_colab=False)
+        hub.keepalive.pulse_once = lambda execute_cli=True: hub.keepalive.status()
         hub.keepalive.start("sess-http-ka")
         srv = create_http_server(hub, host="127.0.0.1", port=0, refresh_s=2)
         port = srv.server_address[1]
@@ -347,35 +351,44 @@ class TestColabStudioEndToEnd(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(json.loads(resp.read().decode("utf-8"))["keepalive"]["enabled"])
 
-            # Non-object JSON array must return 400
-            req_arr = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/action",
-                data=b"[1, 2, 3]",
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx_arr:
-                direct_opener.open(req_arr, timeout=5)
-            self.assertEqual(ctx_arr.exception.code, 400)
-            ctx_arr.exception.close()
+            # Bad payloads that must all return HTTP 400
+            bad_bodies = [
+                b"[1, 2, 3]",
+                json.dumps({"action": "start_sniper", "min_vram_gb": "not-a-number"}).encode("utf-8"),
+                json.dumps({"action": "start_sniper", "candidates": "A100"}).encode("utf-8"),
+                json.dumps({"action": "configure_view", "pinned_metrics": [123]}).encode("utf-8"),
+                json.dumps({"action": "configure_view", "profiles": [123]}).encode("utf-8"),
+            ]
+            for raw_body in bad_bodies:
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/action",
+                    data=raw_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    direct_opener.open(req_bad, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+                ctx_bad.exception.close()
 
-            # Invalid parameter type in start_sniper must return 400
-            req_bad = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/action",
-                data=json.dumps({"action": "start_sniper", "min_vram_gb": "not-a-number"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
-                direct_opener.open(req_bad, timeout=5)
-            self.assertEqual(ctx_bad.exception.code, 400)
-            ctx_bad.exception.close()
+            # Oversized Content-Length (> 1 MiB) must return HTTP 413 without allocating/blocking
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("POST", "/api/action")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(MAX_ACTION_BODY_BYTES + 1))
+                conn.endheaders()
+                resp_big = conn.getresponse()
+                self.assertEqual(resp_big.status, 413)
+                resp_big.read()
+            finally:
+                conn.close()
         finally:
             hub.keepalive.stop()
             srv.shutdown()
             srv.server_close()
 
-        # 4. MCP server: non-dict JSON returns -32600 instead of crashing, and pinned_metrics can be cleared
+        # 4. MCP server: non-dict JSON returns -32600, pinned_metrics clear/preserve, and stdio Content-Length recovery
         with tempfile.TemporaryDirectory() as td:
             mcp = ColabStudioMcpServer(data_dir=Path(td))
             mcp.hub.probe_colab = False
@@ -406,6 +419,26 @@ class TestColabStudioEndToEnd(unittest.TestCase):
                 "params": {"name": "configure_watch_panel", "arguments": {"pinned_metrics": []}},
             })
             self.assertEqual(r_clr["result"]["structuredContent"]["pinned_metrics"], [])
+
+            # Subprocess stdio framing: malformed Content-Length with extra headers -> recovers on next ping,
+            # and oversized Content-Length -> returns -32600 without crashing
+            ping_body = json.dumps({"jsonrpc": "2.0", "id": 42, "method": "ping"}).encode("utf-8")
+            stdio_in = (
+                b"Content-Length: abc\r\nX-Extra-Header: ignored\r\n\r\n"
+                + f"Content-Length: {len(ping_body)}\r\n\r\n".encode("ascii")
+                + ping_body
+                + f"Content-Length: {MAX_MCP_MESSAGE_BYTES + 1}\r\n\r\n".encode("ascii")
+            )
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "mcp_server" / "server.py"), "--data-dir", td],
+                input=stdio_in,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            out_text = proc.stdout.decode("utf-8")
+            self.assertIn('"id": 42', out_text)
+            self.assertIn("-32600", out_text)
 
         # 5. CLI `run` with missing binary returns 127 cleanly instead of raising FileNotFoundError
         with tempfile.TemporaryDirectory() as td:

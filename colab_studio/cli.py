@@ -97,10 +97,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     hub.attach_command(" ".join(cmd))
 
     srv = None
+    srv_started = False
     try:
         if not args.no_web:
             srv = create_http_server(hub, host=args.host, port=args.port, refresh_s=args.refresh)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_th.start()
+            srv_started = True
             print(f"[colab-studio] Live Observatory running at http://{args.host}:{args.port}/ | log={args.log}", flush=True)
 
         try:
@@ -134,7 +137,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return rc
     finally:
         if srv:
-            srv.shutdown()
+            if srv_started:
+                srv.shutdown()
             srv.server_close()
 
 

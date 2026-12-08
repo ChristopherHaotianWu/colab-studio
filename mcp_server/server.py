@@ -376,10 +376,21 @@ class ColabStudioMcpServer:
             }
 
 
+MAX_MCP_MESSAGE_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
 def serve_stdio(server: ColabStudioMcpServer) -> int:
     """Serve MCP over stdio supporting both newline-delimited JSON-RPC and Content-Length framing."""
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
+
+    def _write_frame(resp_obj: Dict[str, Any], header_framing: bool) -> None:
+        encoded = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+        if header_framing:
+            stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
+        else:
+            stdout.write(encoded + b"\n")
+        stdout.flush()
 
     try:
         while True:
@@ -393,16 +404,30 @@ def serve_stdio(server: ColabStudioMcpServer) -> int:
             use_header_framing = False
             if stripped.lower().startswith(b"content-length:"):
                 use_header_framing = True
+                length: Optional[int]
                 try:
                     length = int(stripped.split(b":", 1)[1].strip())
                 except ValueError:
-                    continue
-                # Consume remaining headers until blank line
+                    length = None
+                # Always consume remaining headers until blank line before continuing
                 while True:
                     hline = stdin.readline()
                     if not hline or hline in (b"\r\n", b"\n"):
                         break
-                if length <= 0:
+                if length is None or length <= 0:
+                    continue
+                if length > MAX_MCP_MESSAGE_BYTES:
+                    _write_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: Content-Length {length} exceeds max {MAX_MCP_MESSAGE_BYTES} bytes",
+                            },
+                        },
+                        header_framing=True,
+                    )
                     continue
                 raw_body = stdin.read(length)
             else:
@@ -415,12 +440,7 @@ def serve_stdio(server: ColabStudioMcpServer) -> int:
 
             resp = server.handle_rpc(req)
             if resp is not None:
-                encoded = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-                if use_header_framing:
-                    stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
-                else:
-                    stdout.write(encoded + b"\n")
-                stdout.flush()
+                _write_frame(resp, header_framing=use_header_framing)
     finally:
         server._ensure_demo(False)
         server.hub.keepalive.stop()
