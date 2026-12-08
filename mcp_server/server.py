@@ -37,7 +37,15 @@ from colab_studio.collector import (  # noqa: E402
 )
 from colab_studio.demo import DemoWorkloadSimulator  # noqa: E402
 from colab_studio.discovery import resolve_target_job  # noqa: E402
-from colab_studio.server import dispatch_studio_action  # noqa: E402
+from colab_studio.ledger import (  # noqa: E402
+    DEFAULT_ANALYTICS_TZ,
+    DEFAULT_MIN_SAMPLES,
+    VALID_STRATEGIES,
+    analyze_allocation_history,
+    render_analytics_markdown,
+)
+from colab_studio.orchestrator import SNIPER_STRATEGIES  # noqa: E402
+from colab_studio.server import _require_int, dispatch_studio_action  # noqa: E402
 from colab_studio.ui.renderer import render_studio_html  # noqa: E402
 
 APP_URI = "ui://colab-studio/panel.html"
@@ -67,12 +75,15 @@ class ColabStudioMcpServer:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.bridge_path = self.data_dir / "bridge.json"
         self.live_dir = self.data_dir / "live"
+        env_ledger = os.environ.get("COLAB_STUDIO_LEDGER", "").strip()
+        self.ledger_path = Path(env_ledger).expanduser() if env_ledger else (self.data_dir / "allocation_history.jsonl")
         self.hub = StudioTelemetryHub(
             job_name="colab-studio",
             bridge_path=self.bridge_path,
             live_dir=self.live_dir,
             profile_arg="auto",
             probe_colab=True,
+            ledger_path=self.ledger_path,
         )
         self._demo_sim: Optional[DemoWorkloadSimulator] = None
 
@@ -80,6 +91,7 @@ class ColabStudioMcpServer:
         if enable:
             if self._demo_sim is None:
                 self.hub.probe_colab = False
+                self.hub.record_ledger = False
                 self.hub.configure_view(profiles=["colab", "hardware", "training", "inference", "rl"])
                 self._demo_sim = DemoWorkloadSimulator(self.hub, tick_interval_s=2.0)
                 self._demo_sim.populate_initial_history(steps=32)
@@ -87,6 +99,7 @@ class ColabStudioMcpServer:
         elif self._demo_sim is not None:
             self._demo_sim.stop()
             self._demo_sim = None
+            self.hub.record_ledger = True
 
     def tools_manifest(self) -> list[Dict[str, Any]]:
         return [
@@ -172,8 +185,9 @@ class ColabStudioMcpServer:
                 "name": "manage_sniper_and_keepalive",
                 "title": "Control Sniper Auto-Queue & 4-Min Keep-Alive",
                 "description": (
-                    "Start/stop Sniper prioritized GPU queuing (H100->G4->A100->L4->T4 with OOM escalation "
-                    "& CU balance floor), toggle 4-minute Dual-State Keep-Alive, or safely release sessions."
+                    "Start/stop Sniper multi-strategy GPU queuing (conservative, time_aware, strict_target, "
+                    "hedged_burst [hard-capped <=2 with 429 auto-downgrade]), toggle 4-minute Dual-State "
+                    "Keep-Alive, or safely release sessions."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -182,15 +196,50 @@ class ColabStudioMcpServer:
                             "type": "string",
                             "enum": ["start_sniper", "stop_sniper", "toggle_keepalive", "release_session"],
                         },
+                        "strategy": {
+                            "type": "string",
+                            "enum": list(SNIPER_STRATEGIES),
+                            "default": "conservative",
+                        },
+                        "timezone": {
+                            "type": "string",
+                            "default": DEFAULT_ANALYTICS_TZ,
+                            "description": "IANA timezone for time_aware pacing (e.g. America/New_York)",
+                        },
                         "candidates": {"type": "array", "items": {"type": "string"}},
                         "min_vram_gb": {"type": "number"},
                         "poll_interval_s": {"type": "number"},
+                        "max_rounds": {"type": "integer", "description": "0 = infinite overnight waiting"},
                         "min_cu_balance": {"type": "number"},
+                        "min_samples": {"type": "integer"},
+                        "idle_auto_stop_min": {"type": "number"},
+                        "adopt_existing_session": {"type": "boolean"},
                         "drop_on_oom": {"type": "boolean"},
                         "enable_keepalive": {"type": "boolean"},
                         "dry_run": {"type": "boolean"},
                     },
                     "required": ["action"],
+                },
+            },
+            {
+                "name": "get_allocation_analytics",
+                "title": "Analyze Historical GPU Allocation Availability & Time Windows",
+                "description": (
+                    "Aggregate local allocation_history.jsonl by target IANA timezone (default America/New_York) "
+                    "to discover 24h success rates, 429 rates, weekday vs weekend trends, strategy/tier "
+                    "comparisons, and recommended GPU acquisition windows."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "timezone": {"type": "string", "default": DEFAULT_ANALYTICS_TZ},
+                        "tier": {"type": "string", "description": "Optional GPU tier filter (e.g. G4, H100, A100)"},
+                        "strategy": {"type": "string", "enum": list(VALID_STRATEGIES)},
+                        "days": {"type": "integer", "description": "Optional lookback window in days"},
+                        "min_samples": {"type": "integer", "default": DEFAULT_MIN_SAMPLES},
+                        "ledger_path": {"type": "string", "description": "Optional override JSONL ledger path"},
+                        "format": {"type": "string", "enum": ["markdown", "json"], "default": "markdown"},
+                    },
                 },
             },
             # App-only tools invoked by the embedded MCP App iframe via postMessage
@@ -212,10 +261,17 @@ class ColabStudioMcpServer:
                         "enable": {"type": "boolean"},
                         "profiles": {"type": "array", "items": {"type": "string"}},
                         "pinned_metrics": {"type": "array", "items": {"type": "string"}},
+                        "strategy": {"type": "string"},
+                        "timezone": {"type": "string"},
+                        "tier": {"type": "string"},
                         "candidates": {"type": "array", "items": {"type": "string"}},
                         "min_vram_gb": {"type": "number"},
                         "poll_interval_s": {"type": "number"},
+                        "max_rounds": {"type": "integer"},
                         "min_cu_balance": {"type": "number"},
+                        "min_samples": {"type": "integer"},
+                        "idle_auto_stop_min": {"type": "number"},
+                        "adopt_existing_session": {"type": "boolean"},
                         "drop_on_oom": {"type": "boolean"},
                         "release_session": {"type": "boolean"},
                         "dry_run": {"type": "boolean"},
@@ -316,6 +372,40 @@ class ColabStudioMcpServer:
             return {
                 "content": [{"type": "text", "text": render_markdown_report(snap)}],
                 "structuredContent": snap,
+            }
+
+        if name == "get_allocation_analytics":
+            tz_raw = args.get("timezone", DEFAULT_ANALYTICS_TZ)
+            if not isinstance(tz_raw, str) or not tz_raw.strip():
+                raise ValueError("timezone must be a non-empty IANA timezone string")
+            tier_raw = args.get("tier")
+            if tier_raw is not None and not isinstance(tier_raw, str):
+                raise ValueError("tier must be a string")
+            strat_raw = args.get("strategy")
+            if strat_raw is not None and not isinstance(strat_raw, str):
+                raise ValueError("strategy must be a string")
+            days_val = _require_int(args["days"], "days", min_val=1) if args.get("days") is not None else None
+            ms_val = (
+                _require_int(args["min_samples"], "min_samples", min_val=1)
+                if args.get("min_samples") is not None
+                else DEFAULT_MIN_SAMPLES
+            )
+            fmt = str(args.get("format", "markdown")).strip().lower()
+            if fmt not in ("markdown", "json"):
+                raise ValueError("format must be 'markdown' or 'json'")
+            lp_override = Path(str(args["ledger_path"])).expanduser() if args.get("ledger_path") else self.ledger_path
+            report = analyze_allocation_history(
+                ledger_path=lp_override,
+                timezone_name=tz_raw.strip(),
+                tier=tier_raw.strip() if isinstance(tier_raw, str) and tier_raw.strip() else None,
+                strategy=strat_raw.strip().lower() if isinstance(strat_raw, str) and strat_raw.strip() else None,
+                days=days_val,
+                min_samples=ms_val,
+            )
+            text_out = json.dumps(report, ensure_ascii=False, indent=2) if fmt == "json" else render_analytics_markdown(report)
+            return {
+                "content": [{"type": "text", "text": text_out}],
+                "structuredContent": report,
             }
 
         if name == "app_get_snapshot":
@@ -422,6 +512,12 @@ class ColabStudioMcpServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except (ValueError, TypeError) as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
             }
         except Exception as exc:
             return {

@@ -90,25 +90,83 @@
     else showToast("已复制结构化异常诊断上下文到剪贴板，可直接粘贴发给 Agent！");
   }
 
+  const STRATEGY_HINTS = {
+    conservative: {
+      warn: false,
+      text: "✅ conservative：先检测并接管已有活跃会话防止重复计费，单路优先级轮询 + ±25% 抖动 + 单卡失败冷却，单账号最稳妥。"
+    },
+    time_aware: {
+      warn: false,
+      text: "🕒 time_aware：读取本地账本按目标时区（默认纽约）动态调频——黄金放卡窗 30–45s 积极抢，低谷/429 窗降频 3–8 分钟轻探，可配 max_rounds=0 跨夜蹲守。"
+    },
+    strict_target: {
+      warn: false,
+      text: "🎯 strict_target：拿卡后立刻校验实际分配 GPU/显存，若被静默降级到小卡立即 colab stop 释放重抢（记 downgraded_rejected）；可搭配空闲自动关机省 CU。"
+    },
+    hedged_burst: {
+      warn: true,
+      text: "⚠️ hedged_burst（中风险）：每轮对 Top-2 候选并行探测（代码硬锁并发 ≤ 2），谁先拿到立刻释放另一路；一旦命中 HTTP 429 立即熔断并持久降级为 conservative。"
+    }
+  };
+
+  function updateStrategyHint() {
+    const sel = document.getElementById("sn-strategy");
+    const box = document.getElementById("sn-strategy-hint");
+    if (!sel || !box) return;
+    const info = STRATEGY_HINTS[sel.value] || STRATEGY_HINTS.conservative;
+    box.className = "strategy-hint" + (info.warn ? " warn" : "");
+    box.textContent = info.text;
+  }
+
   async function submitSniperForm() {
+    const strategyEl = document.getElementById("sn-strategy");
+    const tzEl = document.getElementById("sn-tz");
+    const maxRoundsEl = document.getElementById("sn-maxrounds");
+    const idleStopEl = document.getElementById("sn-idle-stop");
+
+    const strategy = (strategyEl && strategyEl.value) || "conservative";
+    const timezone = (tzEl && tzEl.value) || "America/New_York";
     const tiersRaw = document.getElementById("sn-tiers").value || "H100,G4,A100,L4,T4";
     const minVram = parseFloat(document.getElementById("sn-vram").value || "0");
     const interval = parseFloat(document.getElementById("sn-interval").value || "45");
+    const maxRounds = parseInt((maxRoundsEl && maxRoundsEl.value) || "40", 10);
     const minCu = parseFloat(document.getElementById("sn-mincu").value || "50");
+    const idleRaw = idleStopEl ? idleStopEl.value.trim() : "";
     const dropOom = document.getElementById("sn-oom").checked;
     const dryRun = document.getElementById("sn-dry").checked;
     const candidates = tiersRaw.split(",").map(function (s) { return s.trim().toUpperCase(); }).filter(Boolean);
 
-    const next = await window.StudioBridge.invokeAction("start_sniper", {
+    const payload = {
+      strategy: strategy,
+      timezone: timezone,
       candidates: candidates,
       min_vram_gb: minVram,
       poll_interval_s: interval,
+      max_rounds: isNaN(maxRounds) ? 40 : maxRounds,
       min_cu_balance: minCu,
       drop_on_oom: dropOom,
       dry_run: dryRun
+    };
+    if (idleRaw !== "") {
+      const idleNum = parseFloat(idleRaw);
+      if (!isNaN(idleNum) && idleNum > 0) payload.idle_auto_stop_min = idleNum;
+    }
+
+    const next = await window.StudioBridge.invokeAction("start_sniper", payload);
+    if (next) applyIncomingSnapshot(next);
+    showToast("Sniper [" + strategy + "] 已启动: " + candidates.join(" -> "));
+  }
+
+  async function updateAnalyticsFilter() {
+    const tzEl = document.getElementById("an-tz");
+    const tierEl = document.getElementById("an-tier");
+    const tz = (tzEl && tzEl.value) || "America/New_York";
+    const tier = (tierEl && tierEl.value) || "ALL";
+    const next = await window.StudioBridge.invokeAction("configure_analytics", {
+      timezone: tz,
+      tier: tier
     });
     if (next) applyIncomingSnapshot(next);
-    showToast("Sniper 自动排队已启动: " + candidates.join(" -> "));
   }
 
   async function stopSniperNow(release) {
@@ -366,12 +424,172 @@
     });
   }
 
+  function _el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+
+  function _fmtPct(v) { return v != null ? Number(v).toFixed(1) + "%" : "—"; }
+  function _fmtSec(v) { return v != null ? Number(v).toFixed(1) + "s" : "—"; }
+
+  function renderAnalyticsPane() {
+    const rep = SNAP.analytics || null;
+    const sumBox = document.getElementById("an-summary");
+    const recBox = document.getElementById("an-rec-banner");
+    const hmBox = document.getElementById("an-heatmap");
+    const tblBox = document.getElementById("an-tables");
+    if (!sumBox || !recBox || !hmBox || !tblBox) return;
+
+    sumBox.textContent = "";
+    hmBox.textContent = "";
+    tblBox.textContent = "";
+
+    if (!rep) {
+      recBox.className = "strategy-hint";
+      recBox.textContent = "暂无本地抢卡账本数据（运行 Sniper / submit 或执行 colab-studio import-log 导入历史日志后自动呈现）。";
+      return;
+    }
+
+    const tzSel = document.getElementById("an-tz");
+    if (tzSel && rep.timezone && tzSel.value !== rep.timezone) {
+      for (let i = 0; i < tzSel.options.length; i++) {
+        if (tzSel.options[i].value === rep.timezone) { tzSel.value = rep.timezone; break; }
+      }
+    }
+    const tierSel = document.getElementById("an-tier");
+    const fltTier = (rep.filters && rep.filters.tier) || "ALL";
+    if (tierSel && tierSel.value !== fltTier) {
+      for (let i = 0; i < tierSel.options.length; i++) {
+        if (tierSel.options[i].value === fltTier) { tierSel.value = fltTier; break; }
+      }
+    }
+
+    const s = rep.summary || {};
+    const adv = rep.current_hour_advice || {};
+    const cards = [
+      ["有效尝试 / 成功", String(s.attempts || 0) + " / " + String(s.success || 0)],
+      ["总体成功率", _fmtPct(s.success_rate_pct)],
+      ["HTTP 429 限流率", _fmtPct(s.rate_limit_429_pct)],
+      ["当前小时 (" + (adv.label || "—") + ")", String(adv.regime || "insufficient_data") + " · " + _fmtSec(s.avg_duration_sec)]
+    ];
+    cards.forEach(function (pair) {
+      const card = _el("div", "analytics-stat");
+      card.appendChild(_el("div", "analytics-stat-lbl", pair[0]));
+      card.appendChild(_el("div", "analytics-stat-val", pair[1]));
+      sumBox.appendChild(card);
+    });
+
+    const recs = rep.recommended_windows || [];
+    if (recs.length > 0) {
+      recBox.className = "strategy-hint";
+      const recText = recs.map(function (w) {
+        return w.label + " (" + _fmtPct(w.success_rate_pct) + ", " + w.success + "/" + w.attempts + ")";
+      }).join(" · ");
+      recBox.textContent = "🎯 Top 推荐窗口 (" + (rep.timezone || "America/New_York") + "): " + recText;
+    } else {
+      recBox.className = "strategy-hint";
+      recBox.textContent = "ℹ️ " + (rep.cold_start_note || "尚无达到最小样本阈值的推荐窗口。");
+    }
+
+    const hourly = rep.hourly || [];
+    for (let hr = 0; hr < 24; hr++) {
+      const h = hourly[hr] || { label: (hr < 10 ? "0" : "") + hr + ":00", attempts: 0, success: 0, success_rate_pct: null, rate_limit_429_pct: null, sufficient_samples: false };
+      let cls = "hm-cell";
+      if (h.attempts > 0) {
+        if ((h.rate_limit_429_pct || 0) >= 25) cls += " hm-rl";
+        else if (h.sufficient_samples && (h.success_rate_pct || 0) >= 40) cls += " hm-high";
+        else if ((h.success_rate_pct || 0) > 0) cls += " hm-mid";
+        else cls += " hm-low";
+      }
+      const cell = _el("div", cls);
+      cell.title =
+        (h.label || "") + " (" + (rep.timezone || "") + ") | 尝试=" + (h.attempts || 0) +
+        " 成功=" + (h.success || 0) + " 成功率=" + _fmtPct(h.success_rate_pct) +
+        " 429率=" + _fmtPct(h.rate_limit_429_pct) + " 置信度=" + (h.confidence || "none");
+      cell.appendChild(_el("div", "hm-hr", h.label || (hr + ":00")));
+      cell.appendChild(_el("div", "hm-rate", h.attempts > 0 ? _fmtPct(h.success_rate_pct) : "—"));
+      cell.appendChild(_el("div", "hm-cnt", h.attempts > 0 ? (h.success + "/" + h.attempts) : "0"));
+      hmBox.appendChild(cell);
+    }
+
+    function _appendTable(title, headers, rows) {
+      if (!rows || rows.length === 0) return;
+      const hdr = _el("div", "", title);
+      hdr.style.cssText = "font-size:11.5px;font-weight:600;color:var(--fg-muted);margin:10px 0 4px";
+      tblBox.appendChild(hdr);
+      const tbl = _el("table", "events-table");
+      const thead = document.createElement("thead");
+      const trH = document.createElement("tr");
+      headers.forEach(function (hTxt) { trH.appendChild(_el("th", "", hTxt)); });
+      thead.appendChild(trH);
+      tbl.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      rows.forEach(function (rVals) {
+        const tr = document.createElement("tr");
+        rVals.forEach(function (cellTxt) { tr.appendChild(_el("td", "", cellTxt)); });
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      tblBox.appendChild(tbl);
+    }
+
+    const ww = rep.weekday_vs_weekend || {};
+    if ((ww.weekday && ww.weekday.attempts > 0) || (ww.weekend && ww.weekend.attempts > 0)) {
+      const wd = ww.weekday || {};
+      const we = ww.weekend || {};
+      _appendTable(
+        "📅 工作日 vs 周末 (" + (rep.timezone || "") + ")",
+        ["分组", "尝试", "成功", "成功率", "429 率", "平均耗时"],
+        [
+          ["工作日 (Mon–Fri)", wd.attempts || 0, wd.success || 0, _fmtPct(wd.success_rate_pct), _fmtPct(wd.rate_limit_429_pct), _fmtSec(wd.avg_duration_sec)],
+          ["周末 (Sat–Sun)", we.attempts || 0, we.success || 0, _fmtPct(we.success_rate_pct), _fmtPct(we.rate_limit_429_pct), _fmtSec(we.avg_duration_sec)]
+        ]
+      );
+    }
+
+    const byStrat = rep.by_strategy || [];
+    if (byStrat.length > 0) {
+      _appendTable(
+        "♟️ 按策略对比",
+        ["策略", "尝试", "成功", "成功率", "429 率", "降级拒收", "并行释放", "平均耗时"],
+        byStrat.map(function (row) {
+          return [
+            row.strategy || "—", row.attempts || 0, row.success || 0,
+            _fmtPct(row.success_rate_pct), _fmtPct(row.rate_limit_429_pct),
+            row.downgraded_rejected || 0, row.hedged_released || 0, _fmtSec(row.avg_duration_sec)
+          ];
+        })
+      );
+    }
+
+    const byTier = rep.by_tier || [];
+    if (byTier.length > 0) {
+      _appendTable(
+        "🧩 按卡型对比",
+        ["卡型", "尝试", "成功", "成功率", "429 率", "平均耗时", "推荐时段"],
+        byTier.map(function (row) {
+          return [
+            row.tier || "—", row.attempts || 0, row.success || 0,
+            _fmtPct(row.success_rate_pct), _fmtPct(row.rate_limit_429_pct),
+            _fmtSec(row.avg_duration_sec), (row.best_hours || []).join(", ") || "—"
+          ];
+        })
+      );
+    }
+  }
+
   function renderBottomTabs() {
     document.getElementById("tab-events").className = activeBottomTab === "events" ? "primary" : "";
+    const anTab = document.getElementById("tab-analytics");
+    if (anTab) anTab.className = activeBottomTab === "analytics" ? "primary" : "";
     document.getElementById("tab-logs").className = activeBottomTab === "logs" ? "primary" : "";
     document.getElementById("tab-cost").className = activeBottomTab === "cost" ? "primary" : "";
 
     document.getElementById("pane-events").style.display = activeBottomTab === "events" ? "block" : "none";
+    const anPane = document.getElementById("pane-analytics");
+    if (anPane) anPane.style.display = activeBottomTab === "analytics" ? "block" : "none";
     document.getElementById("pane-logs").style.display = activeBottomTab === "logs" ? "block" : "none";
     document.getElementById("pane-cost").style.display = activeBottomTab === "cost" ? "block" : "none";
 
@@ -382,6 +600,8 @@
           esc(e.ts || "") + "</td><td><span class=\"pill\">" + esc(e.kind) + "</span></td><td>" +
           esc(e.message) + "</td></tr>";
       }).join("") || '<tr><td colspan="3" style="color:var(--fg-muted)">暂无阶段或会话事件</td></tr>';
+    } else if (activeBottomTab === "analytics") {
+      renderAnalyticsPane();
     } else if (activeBottomTab === "logs") {
       const q = (document.getElementById("log-filter").value || "").toLowerCase();
       const lines = (SNAP.log_tail || []).filter(function (l) { return !q || l.toLowerCase().indexOf(q) >= 0; });
@@ -402,9 +622,14 @@
     const sn = SNAP.sniper || {};
     const logs = (sn.recent_logs || []).map(function (x) { return "[" + (x.ts || "") + "] " + x.message; }).join("\n");
     const box = document.getElementById("sniper-log-box");
-    if (box) box.textContent = logs || "Sniper 待命中 — 配置优先级队列后点击启动即可后台轮询抢卡。";
+    if (box) box.textContent = logs || "Sniper 待命中 — 配置优先级队列与策略后点击启动即可后台轮询抢卡。";
     const badge = document.getElementById("sniper-state-pill");
-    if (badge) badge.textContent = "状态: " + (sn.state || "IDLE") + (sn.current_round ? " (Round " + sn.current_round + "/" + sn.max_rounds + ")" : "");
+    if (badge) {
+      const stratTxt = sn.strategy ? " [" + sn.strategy + (sn.strategy_downgraded_from ? " ↓429" : "") + "]" : "";
+      const maxLbl = sn.max_rounds === 0 ? "∞" : String(sn.max_rounds || "");
+      badge.textContent = "状态: " + (sn.state || "IDLE") + stratTxt +
+        (sn.current_round ? " (Round " + sn.current_round + "/" + maxLbl + ")" : "");
+    }
   }
 
   function renderAll() {
@@ -440,8 +665,10 @@
     diagnoseAlert: onDiagnoseAlert,
     setBottomTab: function (t) { activeBottomTab = t; renderAll(); },
     renderLogs: function () { if (activeBottomTab === "logs") renderBottomTabs(); },
-    openModal: function (id) { document.getElementById(id).classList.add("open"); },
+    openModal: function (id) { document.getElementById(id).classList.add("open"); updateStrategyHint(); },
     closeModal: function (id) { document.getElementById(id).classList.remove("open"); },
+    onStrategyChange: updateStrategyHint,
+    updateAnalyticsFilter: updateAnalyticsFilter,
     submitSniper: submitSniperForm,
     stopSniper: stopSniperNow,
     refreshNow: pollTick,

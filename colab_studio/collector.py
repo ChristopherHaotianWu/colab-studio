@@ -39,11 +39,15 @@ from .catalog import (
 from .diagnostics import evaluate_diagnostics
 from .keepalive import DualStateKeepAliveScheduler
 from .ledger import (
+    DEFAULT_ANALYTICS_TZ,
+    DEFAULT_MIN_SAMPLES,
     _extract_line_timestamp,
+    analyze_allocation_history,
     append_events,
     get_local_tzinfo,
     make_import_event_id,
     parse_log_allocation_events,
+    resolve_timezone,
 )
 from .orchestrator import SniperAndOrchestrator, SniperConfig
 
@@ -214,6 +218,10 @@ class StudioTelemetryHub:
             ledger_path=ledger_path,
         )
         self._log_mon_window: Deque[str] = collections.deque(maxlen=6)
+        self._analytics_tz: str = DEFAULT_ANALYTICS_TZ
+        self._analytics_tier: Optional[str] = None
+        self._analytics_strategy: Optional[str] = None
+        self._analytics_min_samples: int = DEFAULT_MIN_SAMPLES
 
         # Incremental log file cursor
         self._log_offset: int = 0
@@ -351,6 +359,53 @@ class StudioTelemetryHub:
             if rc == 0 and self._runtime.get("progress_pct") is None:
                 self._runtime["progress_pct"] = 100.0
         self.record_event("exit", f"托管命令退出 (rc={rc})")
+
+    def configure_analytics(
+        self,
+        *,
+        timezone_name: Optional[str] = None,
+        tier: Optional[str] = None,
+        strategy: Optional[str] = None,
+        min_samples: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if timezone_name is not None:
+            tz_clean = str(timezone_name).strip()
+            resolve_timezone(tz_clean)
+        with self._lock:
+            if timezone_name is not None:
+                self._analytics_tz = str(timezone_name).strip() or DEFAULT_ANALYTICS_TZ
+            if tier is not None:
+                t_clean = str(tier).strip().upper()
+                self._analytics_tier = None if t_clean in ("", "ALL") else t_clean
+            if strategy is not None:
+                s_clean = str(strategy).strip().lower()
+                self._analytics_strategy = None if s_clean in ("", "all") else s_clean
+            if min_samples is not None:
+                self._analytics_min_samples = max(1, int(min_samples))
+        return self.get_analytics()
+
+    def get_analytics(
+        self,
+        *,
+        timezone_name: Optional[str] = None,
+        tier: Optional[str] = None,
+        strategy: Optional[str] = None,
+        days: Optional[int] = None,
+        min_samples: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            tz_eff = timezone_name if timezone_name is not None else self._analytics_tz
+            tier_eff = tier if tier is not None else self._analytics_tier
+            strat_eff = strategy if strategy is not None else self._analytics_strategy
+            ms_eff = min_samples if min_samples is not None else self._analytics_min_samples
+        return analyze_allocation_history(
+            ledger_path=self.ledger_path,
+            timezone_name=tz_eff,
+            tier=tier_eff,
+            strategy=strat_eff,
+            days=days,
+            min_samples=ms_eff,
+        )
 
     def configure_view(
         self,
@@ -841,6 +896,11 @@ class StudioTelemetryHub:
             if need_ka_start and not self.keepalive.status().get("enabled"):
                 self.keepalive.start(need_ka_start)
 
+        try:
+            analytics_data = self.get_analytics()
+        except Exception:
+            analytics_data = None
+
         with self._lock:
             snap: Dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
@@ -858,6 +918,7 @@ class StudioTelemetryHub:
                 "runtime": rt_copy,
                 "keepalive": self.keepalive.status(),
                 "sniper": sniper_st,
+                "analytics": analytics_data,
                 "stages": list(self._stages.values()),
                 "hw_series": list(self._hw_series),
                 "cu_series": list(self._cu_series),

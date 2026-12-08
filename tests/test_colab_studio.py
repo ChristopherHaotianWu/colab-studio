@@ -1117,10 +1117,8 @@ class TestSniperStrategiesAndConcurrency(unittest.TestCase):
             new_calls.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
         )
         orch.start_sniper(SniperConfig(candidates=["H100", "G4"], strategy="conservative", poll_interval_s=0.05))
-        for _ in range(40):
-            if orch.status()["state"] == "ACQUIRED":
-                break
-            time.sleep(0.02)
+        if orch._thread is not None:
+            orch._thread.join(timeout=3.0)
         st = orch.status()
         self.assertEqual(st["state"], "ACQUIRED")
         self.assertEqual(st["acquired_session"], "existing-g4-777")
@@ -1165,10 +1163,8 @@ class TestSniperStrategiesAndConcurrency(unittest.TestCase):
                     max_rounds=5,
                 )
             )
-            for _ in range(100):
-                if hub.sniper.status()["state"] == "ACQUIRED":
-                    break
-                time.sleep(0.02)
+            if hub.sniper._thread is not None:
+                hub.sniper._thread.join(timeout=5.0)
             self.assertEqual(hub.sniper.status()["state"], "ACQUIRED")
             self.assertEqual(hub.sniper.status()["acquired_tier"], "A100")
             # H100 failed twice (rounds 1 & 2) -> entered cooldown for round 3, so H100 was skipped in round 3!
@@ -1383,10 +1379,8 @@ class TestSniperStrategiesAndConcurrency(unittest.TestCase):
                     max_rounds=4,
                 )
             )
-            for _ in range(100):
-                if orch.status()["state"] == "ACQUIRED":
-                    break
-                time.sleep(0.02)
+            if orch._thread is not None:
+                orch._thread.join(timeout=5.0)
             st = orch.status()
             self.assertEqual(st["state"], "ACQUIRED")
             self.assertEqual(st["strategy"], "conservative")
@@ -1555,6 +1549,275 @@ class TestSniperStrategiesAndConcurrency(unittest.TestCase):
         self.assertEqual([r["source"] for r in recs_sub], ["submit", "submit"])
         self.assertEqual([r["outcome"] for r in recs_sub], ["unavailable", "success"])
         self.assertEqual([r["requested_tier"] for r in recs_sub], ["H100", "G4"])
+
+
+class TestCliHttpMcpUiIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._root = Path(self._tmpdir.name)
+        self._ledger = self._root / "allocation_history.jsonl"
+        self._env_patch = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "COLAB_STUDIO_REGISTRY": str(self._root / "jobs.json"),
+                "COLAB_STUDIO_LEDGER": str(self._ledger),
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+
+    def test_01_cli_import_record_stats_and_sniper_flags(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from colab_studio.cli import main as cli_main
+
+        log_path = self._root / "sample_orch.log"
+        log_path.write_text(
+            "\n".join([
+                "[audit-orch 2026-12-07 05:08:09] [Phase2:H100] Alloc round 1/40 | balance=940.65 CU | active=0",
+                "[audit-orch 2026-12-07 05:08:09] $ colab new --gpu H100 -s s2a-h100-10001",
+                "[audit-orch 2026-12-07 05:11:23] H100 unavailable in round 1: capacity unavailable",
+                "[audit-orch 2026-12-07 11:14:38] [Phase2:G4] Alloc round 1/40 | balance=940.65 CU | active=0",
+                "[audit-orch 2026-12-07 11:14:38] $ colab new --gpu G4 -s s2a-g4-10002",
+                "[audit-orch 2026-12-07 11:16:13] Allocated G4 session 's2a-g4-10002' successfully.",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. import-log #1 & #2 (idempotent)
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = cli_main([
+                "import-log", str(log_path),
+                "--ledger", str(self._ledger),
+                "--source-tz", "America/Los_Angeles",
+                "--format", "json",
+            ])
+        self.assertEqual(rc1, 0)
+        res1 = json.loads(buf1.getvalue())
+        self.assertEqual(res1["written"], 2)
+        self.assertEqual(res1["skipped_duplicate"], 0)
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main([
+                "import-log", str(log_path),
+                "--ledger", str(self._ledger),
+                "--source-tz", "America/Los_Angeles",
+                "--format", "json",
+            ])
+        self.assertEqual(rc2, 0)
+        res2 = json.loads(buf2.getvalue())
+        self.assertEqual(res2["written"], 0)
+        self.assertEqual(res2["skipped_duplicate"], 2)
+
+        # 2. record
+        buf_rec = io.StringIO()
+        with redirect_stdout(buf_rec):
+            rc_rec = cli_main([
+                "record",
+                "--tier", "G4",
+                "--allocated-tier", "G4",
+                "--outcome", "success",
+                "--strategy", "time_aware",
+                "--ts", "2026-12-07T19:20:00Z",
+                "--duration", "42.5",
+                "--ledger", str(self._ledger),
+                "--format", "json",
+            ])
+        self.assertEqual(rc_rec, 0)
+        rec_out = json.loads(buf_rec.getvalue())
+        self.assertEqual(rec_out["written"], 1)
+        self.assertEqual(rec_out["event"]["source"], "manual")
+
+        # 3. stats (markdown & json)
+        buf_st = io.StringIO()
+        with redirect_stdout(buf_st):
+            rc_st = cli_main([
+                "stats",
+                "--ledger", str(self._ledger),
+                "--tz", "America/New_York",
+                "--tier", "G4",
+                "--format", "json",
+            ])
+        self.assertEqual(rc_st, 0)
+        st_json = json.loads(buf_st.getvalue())
+        self.assertEqual(st_json["timezone"], "America/New_York")
+        self.assertEqual(st_json["summary"]["attempts"], 2)
+        self.assertEqual(st_json["summary"]["success"], 2)
+
+        buf_md = io.StringIO()
+        with redirect_stdout(buf_md):
+            rc_md = cli_main(["stats", "--ledger", str(self._ledger), "--tz", "America/New_York"])
+        self.assertEqual(rc_md, 0)
+        self.assertIn("America/New_York", buf_md.getvalue())
+
+        # 4. Invalid timezone / missing file -> non-zero exit code with clear stderr
+        buf_err = io.StringIO()
+        with redirect_stderr(buf_err):
+            rc_bad_tz = cli_main(["stats", "--ledger", str(self._ledger), "--tz", "Mars/Olympus"])
+        self.assertNotEqual(rc_bad_tz, 0)
+        self.assertIn("Mars/Olympus", buf_err.getvalue())
+
+        buf_err2 = io.StringIO()
+        with redirect_stderr(buf_err2):
+            rc_miss = cli_main(["import-log", str(self._root / "missing.log"), "--ledger", str(self._ledger)])
+        self.assertNotEqual(rc_miss, 0)
+
+        # 5. sniper dry-run with strategy & --max-rounds 0
+        buf_sn = io.StringIO()
+        with redirect_stdout(buf_sn):
+            rc_sn = cli_main([
+                "sniper",
+                "--accelerators", "G4,A100",
+                "--strategy", "strict_target",
+                "--tz", "America/New_York",
+                "--max-rounds", "0",
+                "--ledger", str(self._ledger),
+                "--dry-run",
+            ])
+        self.assertEqual(rc_sn, 0)
+        sn_out = json.loads(buf_sn.getvalue())
+        self.assertEqual(sn_out["state"], "ACQUIRED")
+        self.assertEqual(sn_out["strategy"], "strict_target")
+        self.assertEqual(sn_out["max_rounds"], 0)
+
+    def test_02_http_mcp_validation_analytics_and_ui_rendering(self) -> None:
+        from colab_studio.ledger import record_allocation_event
+
+        record_allocation_event(
+            requested_tier="G4",
+            allocated_tier="G4",
+            outcome="success",
+            strategy="time_aware",
+            ts_utc="2026-12-07T08:10:00Z",
+            duration_sec=32.0,
+            ledger_path=self._ledger,
+        )
+
+        # 1. HTTP /api/analytics & /api/action boundary validation
+        hub = StudioTelemetryHub(job_name="http-strat-test", probe_colab=False, ledger_path=self._ledger)
+        hub.keepalive.pulse_once = lambda execute_cli=True: hub.keepalive.status()
+        srv = create_http_server(hub, host="127.0.0.1", port=0, refresh_s=2)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/api/analytics?tz=America/New_York&tier=G4", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                an = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(an["timezone"], "America/New_York")
+                self.assertEqual(an["summary"]["success"], 1)
+
+            # Invalid timezone on GET /api/analytics -> HTTP 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx_tz:
+                opener.open(f"http://127.0.0.1:{port}/api/analytics?tz=Mars/Olympus", timeout=5)
+            self.assertEqual(ctx_tz.exception.code, 400)
+            ctx_tz.exception.close()
+
+            # Bad start_sniper payloads -> HTTP 400
+            bad_payloads = [
+                {"action": "start_sniper", "strategy": "multi_account_spoof"},
+                {"action": "start_sniper", "timezone": "Mars/Olympus"},
+                {"action": "start_sniper", "max_rounds": -1},
+                {"action": "start_sniper", "max_rounds": True},
+                {"action": "start_sniper", "min_vram_gb": True},
+                {"action": "start_sniper", "candidates": []},
+                {"action": "configure_analytics", "timezone": "Mars/Olympus"},
+            ]
+            for body in bad_payloads:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/action",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    opener.open(req, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400, f"Expected 400 for {body}")
+                ctx_bad.exception.close()
+
+            # Valid start_sniper with hedged_burst + dry_run clamps concurrency <= 2
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/action",
+                data=json.dumps({
+                    "action": "start_sniper",
+                    "strategy": "hedged_burst",
+                    "hedged_concurrency": 10,
+                    "max_rounds": 0,
+                    "timezone": "America/New_York",
+                    "candidates": ["H100", "G4"],
+                    "dry_run": True,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req_ok, timeout=5) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+                st_ok = json.loads(r_ok.read().decode("utf-8"))
+                self.assertEqual(st_ok["sniper"]["hedged_concurrency"], 2)
+                self.assertEqual(st_ok["sniper"]["max_rounds"], 0)
+        finally:
+            hub.sniper.stop_sniper()
+            hub.keepalive.stop()
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. MCP `get_allocation_analytics` & invalid param JSON-RPC -32602
+        mcp = ColabStudioMcpServer(data_dir=self._root / "mcp_data")
+        mcp.hub.probe_colab = False
+        tools = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        tool_names = {t["name"] for t in tools}
+        self.assertIn("get_allocation_analytics", tool_names)
+
+        res_an = mcp.handle_rpc({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_allocation_analytics",
+                "arguments": {"timezone": "America/New_York", "tier": "G4", "format": "markdown"},
+            },
+        })
+        self.assertEqual(res_an["result"]["structuredContent"]["summary"]["success"], 1)
+        self.assertIn("America/New_York", res_an["result"]["content"][0]["text"])
+
+        res_bad_tz = mcp.handle_rpc({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_allocation_analytics",
+                "arguments": {"timezone": "Mars/Olympus"},
+            },
+        })
+        self.assertEqual(res_bad_tz["error"]["code"], -32602)
+
+        res_bad_strat = mcp.handle_rpc({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_sniper_and_keepalive",
+                "arguments": {"action": "start_sniper", "strategy": "not_a_strategy"},
+            },
+        })
+        self.assertEqual(res_bad_strat["error"]["code"], -32602)
+
+        # 3. Rendered HTML contains 「抢卡规律」 Tab, 4 strategies, hedged_burst warning, zero external CDN
+        html = render_studio_html(hub.snapshot(), live_http=False)
+        self.assertIn("tab-analytics", html)
+        self.assertIn("抢卡规律", html)
+        for s_name in ("conservative", "time_aware", "strict_target", "hedged_burst"):
+            self.assertIn(s_name, html)
+        self.assertIn("中风险", html)
+        self.assertIn("429", html)
+        self.assertNotIn("<script src=", html)
+        self.assertNotIn('<link rel="stylesheet"', html)
 
 
 if __name__ == "__main__":

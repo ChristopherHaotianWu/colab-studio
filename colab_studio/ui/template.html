@@ -55,10 +55,11 @@
       <div id="workload-grid" class="chart-grid-3"></div>
     </section>
 
-    <!-- Bottom Detail Tabs: Events / Live Logs / CU Cost Curve -->
+    <!-- Bottom Detail Tabs: Events / Analytics / Live Logs / CU Cost Curve -->
     <section class="section">
       <div class="tabs-bar">
         <button id="tab-events" class="primary" onclick="StudioApp.setBottomTab('events')">🗂 阶段与抢卡事件流</button>
+        <button id="tab-analytics" onclick="StudioApp.setBottomTab('analytics')">📊 抢卡规律</button>
         <button id="tab-logs" onclick="StudioApp.setBottomTab('logs')">📜 实时终端日志搜索</button>
         <button id="tab-cost" onclick="StudioApp.setBottomTab('cost')">💳 Colab CU 消耗曲线</button>
       </div>
@@ -68,6 +69,35 @@
           <thead><tr><th style="width:185px">时间</th><th style="width:100px">类型</th><th>事件详情</th></tr></thead>
           <tbody id="events-tbody"></tbody>
         </table>
+      </div>
+
+      <div id="pane-analytics" class="card" style="display:none">
+        <div class="analytics-bar">
+          <div style="font-weight:700;font-size:12.5px">📊 本地抢卡账本时段规律（24h 热力图 &amp; 策略对比）</div>
+          <div class="analytics-controls">
+            <label style="font-size:11.5px;color:var(--fg-muted)">时区:</label>
+            <select id="an-tz" onchange="StudioApp.updateAnalyticsFilter()">
+              <option value="America/New_York" selected>America/New_York (纽约)</option>
+              <option value="America/Los_Angeles">America/Los_Angeles (美西)</option>
+              <option value="Asia/Shanghai">Asia/Shanghai (北京)</option>
+              <option value="UTC">UTC</option>
+            </select>
+            <label style="font-size:11.5px;color:var(--fg-muted)">卡型:</label>
+            <select id="an-tier" onchange="StudioApp.updateAnalyticsFilter()">
+              <option value="ALL" selected>全部卡型</option>
+              <option value="H100">H100</option>
+              <option value="G4">G4</option>
+              <option value="A100">A100</option>
+              <option value="L4">L4</option>
+              <option value="T4">T4</option>
+            </select>
+          </div>
+        </div>
+        <div id="an-summary" class="analytics-kpis"></div>
+        <div id="an-rec-banner" class="strategy-hint"></div>
+        <div style="font-size:11.5px;font-weight:600;color:var(--fg-muted);margin-top:6px">🕒 24 小时成功率热力图（00:00–23:00）</div>
+        <div id="an-heatmap" class="hm-grid"></div>
+        <div id="an-tables"></div>
       </div>
 
       <div id="pane-logs" class="card" style="display:none">
@@ -112,6 +142,24 @@
       </div>
       <div class="form-grid">
         <div class="field">
+          <label>抢卡策略模式 (Strategy)</label>
+          <select id="sn-strategy" onchange="StudioApp.onStrategyChange()">
+            <option value="conservative" selected>conservative · 稳妥单路（默认·防重复开卡+抖动冷却）</option>
+            <option value="time_aware">time_aware · 时段自适应（按纽约时间账本规律调频）</option>
+            <option value="strict_target">strict_target · 严选防降级（核验实得卡型·降级秒释放）</option>
+            <option value="hedged_burst">hedged_burst · 克制并行（中风险·硬锁≤2路·遇429自动降级）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>时段分析时区 (Time-Aware TZ)</label>
+          <select id="sn-tz">
+            <option value="America/New_York" selected>America/New_York (纽约)</option>
+            <option value="America/Los_Angeles">America/Los_Angeles (美西)</option>
+            <option value="Asia/Shanghai">Asia/Shanghai (北京)</option>
+            <option value="UTC">UTC</option>
+          </select>
+        </div>
+        <div class="field">
           <label>候选算力优先级队列（逗号分隔）</label>
           <input id="sn-tiers" type="text" value="H100,G4,A100,L4,T4" />
         </div>
@@ -130,9 +178,20 @@
           <input id="sn-interval" type="number" value="45" min="15" max="300" />
         </div>
         <div class="field">
+          <label>最大轮次（0 = 无限跨夜持久蹲守）</label>
+          <input id="sn-maxrounds" type="number" value="40" min="0" step="1" />
+        </div>
+        <div class="field">
           <label>CU 余额保护红线（低于此值自动停机）</label>
           <input id="sn-mincu" type="number" value="50" min="0" step="10" />
         </div>
+        <div class="field">
+          <label>空闲自动关机（分钟，留空=关闭）</label>
+          <input id="sn-idle-stop" type="number" value="" min="0" step="5" placeholder="如 30（省 CU）" />
+        </div>
+      </div>
+      <div id="sn-strategy-hint" class="strategy-hint">
+        ✅ conservative：先检测并接管已有活跃会话防止重复计费，单路优先级轮询 + ±25% 抖动 + 单卡失败冷却，单账号最稳妥。
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;font-size:12px">
         <label><input id="sn-oom" type="checkbox" checked /> 遇到 OOM 自动丢弃小卡并升档 (<code>--drop-on-oom</code>)</label>

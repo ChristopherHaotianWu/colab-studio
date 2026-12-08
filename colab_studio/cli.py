@@ -38,8 +38,19 @@ from .collector import (
 )
 from .demo import DemoWorkloadSimulator
 from .discovery import register_job, resolve_target_job, unregister_job
-from .ledger import record_allocation_event
+from .ledger import (
+    DEFAULT_ANALYTICS_TZ,
+    DEFAULT_MIN_SAMPLES,
+    VALID_OUTCOMES,
+    VALID_SOURCES,
+    VALID_STRATEGIES,
+    analyze_allocation_history,
+    import_log_file,
+    record_allocation_event,
+    render_analytics_markdown,
+)
 from .orchestrator import (
+    SNIPER_STRATEGIES,
     SniperConfig,
     classify_failure,
     drop_tiers_up_to_vram,
@@ -58,6 +69,7 @@ def _add_common_obs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--status-json", type=Path, default=None, help="Optional status.json to merge")
     p.add_argument("--bridge-json", type=Path, default=None, help="Optional agy-colab-panel bridge.json path to sync")
     p.add_argument("--live-dir", type=Path, default=None, help="Optional directory to persist status.json & STATUS.md")
+    p.add_argument("--ledger", type=Path, default=None, help="Optional allocation_history.jsonl path override")
     p.add_argument("--custom-catalog", type=Path, default=None, help="Optional JSON file defining custom metrics")
     p.add_argument("--profile", default="auto", help="Profiles: auto,all,colab,hardware,training,inference,rl")
     p.add_argument("--metrics", default="", help="Optional comma-separated metric keys to pin")
@@ -104,6 +116,7 @@ def _build_hub_from_args(args: argparse.Namespace, default_name: str = "colab-st
         probe_local_hw=getattr(args, "probe_local_hw", False),
         colab_poll_interval_s=getattr(args, "colab_interval", 25.0),
         proxy_url=getattr(args, "proxy", None),
+        ledger_path=getattr(args, "ledger", None),
     )
 
 
@@ -402,30 +415,74 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 7. sniper
     p_sniper = sub.add_parser("sniper", help="Auto-queue for prioritized Colab GPUs + 4-min Keep-Alive")
     p_sniper.add_argument("--accelerators", default="H100,G4,A100,L4,T4")
+    p_sniper.add_argument("--strategy", choices=list(SNIPER_STRATEGIES), default="conservative")
+    p_sniper.add_argument("--tz", "--timezone", dest="timezone", default=DEFAULT_ANALYTICS_TZ)
     p_sniper.add_argument("--min-vram", type=float, default=24.0)
     p_sniper.add_argument("--interval", type=float, default=45.0)
-    p_sniper.add_argument("--max-rounds", type=int, default=40)
+    p_sniper.add_argument("--max-rounds", type=int, default=40, help="Max rounds (0 = infinite overnight waiting)")
     p_sniper.add_argument("--min-balance", type=float, default=50.0)
+    p_sniper.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES)
+    p_sniper.add_argument("--idle-auto-stop", type=float, default=None, help="Optional idle auto-stop minutes")
+    p_sniper.add_argument("--no-adopt", action="store_true", help="Do not adopt existing active Colab sessions")
+    p_sniper.add_argument("--ledger", type=Path, default=None, help="Optional allocation_history.jsonl override")
     p_sniper.add_argument("--dry-run", action="store_true")
     p_sniper.add_argument("--proxy", default=None)
 
     # 8. submit
     p_sub = sub.add_parser("submit", help="Submit resilient multi-tier Colab job with `--drop-on-oom` escalation")
     p_sub.add_argument("--accelerators", default="H100,G4,A100,L4,T4")
+    p_sub.add_argument("--strategy", choices=list(SNIPER_STRATEGIES), default="conservative")
     p_sub.add_argument("--min-vram", type=float, default=0.0)
     p_sub.add_argument("--min-balance", type=float, default=50.0)
     p_sub.add_argument("--drop-on-oom", dest="drop_on_oom", action="store_true", default=True)
     p_sub.add_argument("--no-drop-on-oom", dest="drop_on_oom", action="store_false")
     p_sub.add_argument("--tier-args", action="append", default=[], help="Per-tier args, e.g. A100:'--bs 64'")
-    p_sub.add_argument("--max-rounds", type=int, default=20)
+    p_sub.add_argument("--max-rounds", type=int, default=20, help="Max rounds (0 = infinite)")
     p_sub.add_argument("--interval", type=float, default=45.0)
     p_sub.add_argument("--timeout", type=float, default=3600.0)
     p_sub.add_argument("--session-prefix", default="studio")
+    p_sub.add_argument("--ledger", type=Path, default=None, help="Optional allocation_history.jsonl override")
     p_sub.add_argument("--proxy", default=None)
     p_sub.add_argument("--dry-run", action="store_true")
     p_sub.add_argument("cmd", nargs=argparse.REMAINDER)
 
-    # 9. bundle
+    # 9. stats (allocation history & IANA timezone analytics)
+    p_stats = sub.add_parser("stats", help="Analyze GPU allocation history & optimal time windows")
+    p_stats.add_argument("--ledger", type=Path, default=None, help="Path to allocation_history.jsonl")
+    p_stats.add_argument("--tz", "--timezone", dest="timezone", default=DEFAULT_ANALYTICS_TZ)
+    p_stats.add_argument("--tier", default=None, help="Filter by requested GPU tier (e.g. G4, H100)")
+    p_stats.add_argument("--strategy", default=None, help="Filter by strategy")
+    p_stats.add_argument("--days", type=int, default=None, help="Optional lookback window in days")
+    p_stats.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES)
+    p_stats.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    # 10. import-log (idempotent external orchestrator log importer)
+    p_imp = sub.add_parser("import-log", help="Idempotently import allocation events from an orchestrator log")
+    p_imp.add_argument("log_path", type=Path, help="Path to orchestrator/submit/sniper log file")
+    p_imp.add_argument("--ledger", type=Path, default=None, help="Path to allocation_history.jsonl")
+    p_imp.add_argument("--source-tz", default=None, help="IANA timezone for naive log timestamps (default: system local)")
+    p_imp.add_argument("--source-tag", default=None, help="Optional source tag for deterministic dedup key")
+    p_imp.add_argument("--strategy", choices=list(VALID_STRATEGIES), default="external")
+    p_imp.add_argument("--format", choices=["text", "json"], default="text")
+
+    # 11. record (manual/script 1-line allocation event recorder)
+    p_rec = sub.add_parser("record", help="Append one structured allocation event to local JSONL ledger")
+    p_rec.add_argument("--tier", required=True, help="Requested GPU/TPU tier (e.g. G4, H100, A100)")
+    p_rec.add_argument("--outcome", required=True, choices=list(VALID_OUTCOMES))
+    p_rec.add_argument("--allocated-tier", default=None)
+    p_rec.add_argument("--allocated-vram", type=float, default=None)
+    p_rec.add_argument("--source", choices=list(VALID_SOURCES), default="manual")
+    p_rec.add_argument("--strategy", choices=list(VALID_STRATEGIES), default="external")
+    p_rec.add_argument("--ts", default=None, help="Optional event timestamp (ISO-8601 or YYYY-MM-DD HH:MM:SS)")
+    p_rec.add_argument("--source-tz", default=None, help="IANA timezone if --ts is naive")
+    p_rec.add_argument("--duration", type=float, default=None, help="Attempt duration in seconds")
+    p_rec.add_argument("--round", dest="round_num", type=int, default=None)
+    p_rec.add_argument("--session", default=None)
+    p_rec.add_argument("--note", default="")
+    p_rec.add_argument("--ledger", type=Path, default=None)
+    p_rec.add_argument("--format", choices=["text", "json"], default="text")
+
+    # 12. bundle
     p_bun = sub.add_parser("bundle", help="Compile portable zero-dependency single-file script")
     p_bun.add_argument("--output", type=Path, default=Path("dist/colab_studio_single.py"))
 
@@ -469,20 +526,115 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_run(args)
 
     if args.subcmd == "submit":
+        if args.max_rounds < 0:
+            print("Error: --max-rounds must be >= 0 (0 = infinite).", file=sys.stderr)
+            return 2
         return _cmd_submit(args)
 
+    if args.subcmd == "stats":
+        try:
+            report = analyze_allocation_history(
+                ledger_path=args.ledger,
+                timezone_name=args.timezone,
+                tier=args.tier,
+                strategy=args.strategy,
+                days=args.days,
+                min_samples=args.min_samples,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"[colab-studio stats] Error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(render_analytics_markdown(report))
+        return 0
+
+    if args.subcmd == "import-log":
+        try:
+            res = import_log_file(
+                args.log_path,
+                ledger_path=args.ledger,
+                source_tz=args.source_tz,
+                source_tag=args.source_tag,
+                strategy=args.strategy,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"[colab-studio import-log] Error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[colab-studio import-log] log={res['log_path']} | source_tz={res['source_tz']} | "
+                f"parsed={res['parsed']} written={res['written']} skipped_duplicate={res['skipped_duplicate']} "
+                f"-> {res['ledger_path']}"
+            )
+        return 0
+
+    if args.subcmd == "record":
+        try:
+            res = record_allocation_event(
+                requested_tier=args.tier,
+                outcome=args.outcome,
+                allocated_tier=args.allocated_tier,
+                allocated_vram_gb=args.allocated_vram,
+                source=args.source,
+                strategy=args.strategy,
+                ts_utc=args.ts,
+                source_tz=args.source_tz,
+                duration_sec=args.duration,
+                round_num=args.round_num,
+                session_id=args.session,
+                note=args.note,
+                ledger_path=args.ledger,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"[colab-studio record] Error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            ev = res["event"]
+            print(
+                f"[colab-studio record] event_id={ev['event_id']} ts_utc={ev['ts_utc']} "
+                f"tier={ev['requested_tier']} outcome={ev['outcome']} written={res['written']} -> {res['ledger_path']}"
+            )
+        return 0
+
     if args.subcmd == "sniper":
-        hub = StudioTelemetryHub(job_name="colab-sniper", probe_colab=not args.dry_run, proxy_url=args.proxy)
-        cfg = SniperConfig(
-            candidates=[x.strip().upper() for x in args.accelerators.split(",") if x.strip()],
-            min_vram_gb=args.min_vram,
-            poll_interval_s=args.interval,
-            max_rounds=args.max_rounds,
-            min_cu_balance=args.min_balance,
+        try:
+            cfg = SniperConfig(
+                candidates=[x.strip().upper() for x in args.accelerators.split(",") if x.strip()],
+                min_vram_gb=args.min_vram,
+                poll_interval_s=args.interval,
+                max_rounds=args.max_rounds,
+                min_cu_balance=args.min_balance,
+                strategy=args.strategy,
+                timezone=args.timezone,
+                min_samples=args.min_samples,
+                idle_auto_stop_min=args.idle_auto_stop,
+                adopt_existing_session=not args.no_adopt,
+                ledger_path=args.ledger,
+            )
+        except ValueError as exc:
+            print(f"[colab-studio sniper] Error: {exc}", file=sys.stderr)
+            return 2
+        hub = StudioTelemetryHub(
+            job_name="colab-sniper",
+            probe_colab=not args.dry_run,
+            proxy_url=args.proxy,
+            ledger_path=args.ledger,
         )
+        wait_ev = threading.Event()
         hub.sniper.start_sniper(cfg, dry_run=args.dry_run)
-        while hub.sniper.status()["state"] == "QUEUING":
-            time.sleep(0.2 if args.dry_run else 2.0)
+        try:
+            while hub.sniper.status()["state"] == "QUEUING":
+                wait_ev.wait(0.1 if args.dry_run else 1.5)
+        except KeyboardInterrupt:
+            hub.sniper.stop_sniper(release_session=False)
+        finally:
+            hub.keepalive.stop()
         st = hub.sniper.status()
         print(json.dumps(st, ensure_ascii=False, indent=2))
         return 0 if st["state"] == "ACQUIRED" else 1
