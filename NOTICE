@@ -1,0 +1,47 @@
+colab-studio
+Copyright (c) 2026 Colab Studio Contributors
+Licensed under the MIT License (see LICENSE).
+
+================================================================================
+UPSTREAM ACKNOWLEDGEMENTS & ARCHITECTURAL LINEAGE
+================================================================================
+
+This open-source project (`colab-studio`) explicitly cites, credits, and builds
+upon the product concepts and ecosystem bridge conventions pioneered by:
+
+  Project : agy-colab-panel
+  Author  : @cyscjl
+  URL     : https://github.com/cyscjl/agy-colab-panel
+
+Specifically, `colab-studio` draws inspiration from and maintains bidirectional
+state interoperability (`bridge.json`) with `cyscjl/agy-colab-panel` across the
+following foundational capabilities:
+
+  1. Antigravity Companion Panel & State Bridge (`bridge.json`):
+     Bringing Google Colab Compute Units (CU) balance, tier status, active
+     runtime tracking, and MCP-driven agent awareness directly into the
+     Antigravity side pane and conversation context.
+  2. Dual-State Non-Disruptive Kernel Keep-Alive (4-Minute Heartbeat):
+     Preventing Colab's ~90-minute idle kernel recycling by distinguishing idle
+     kernels (lightweight silent activity ping without polluting execution
+     history) from busy kernels (safe `kernel_info_request` status probes that
+     never interrupt active training or benchmark workloads).
+  3. Auto-Queue ("Sniper") & Network Proxy Resilience:
+     Automated accelerator polling with HTTP 429/503 exponential backoff and
+     environment-aware HTTP/HTTPS/SOCKS5/WebSocket proxy fallback.
+
+Building upon that foundation, `colab-studio` is a clean-room, zero-dependency
+universal re-architecture adding:
+  - Multi-tier fault-tolerant DAG job orchestration (`H100 -> G4 -> A100 -> L4 -> T4`)
+    with per-tier CLI/env profiles, `--drop-on-oom` automatic VRAM tier
+    escalation, CU balance safety guardrails, and detached VM execution;
+  - Universal 9-dimension `nvidia-smi` piggyback hardware telemetry + 5 modular
+    workload profiles (`colab`, `hardware`, `training`, `inference`, `rl`)
+    covering 31+ standardized metrics plus zero-SDK log auto-discovery;
+  - Automated cross-metric bottleneck & anomaly diagnostics ("Fake-Busy vs.
+    Truly Compute-Bound", memory-bandwidth saturation, monotonic VRAM leak,
+    thermal/power throttling, ECC DBE bad-card alerts, and RL policy collapse);
+  - Dual-surface zero-dependency Canvas frontend (Antigravity Aux Pane +
+    Full-Screen Observatory / standalone Web `:8765`) featuring Compute-Bubble
+    dual-line overlay charts, time-synced multi-chart crosshairs, and dual-layer
+    educational Hover diagnostic cards.

@@ -1,0 +1,301 @@
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from colab_studio import UPSTREAM_ATTRIBUTION  # noqa: E402
+from colab_studio.account import ColabAccountAdapter, read_agy_bridge, write_agy_bridge  # noqa: E402
+from colab_studio.bundler import build_single_file_bundle  # noqa: E402
+from colab_studio.catalog import PROFILES, render_catalog_output  # noqa: E402
+from colab_studio.collector import StudioTelemetryHub, render_markdown_report  # noqa: E402
+from colab_studio.demo import DemoWorkloadSimulator  # noqa: E402
+from colab_studio.integrations import StudioHFTrainerCallback, StudioRLStepTracker  # noqa: E402
+from colab_studio.keepalive import DualStateKeepAliveScheduler  # noqa: E402
+from colab_studio.orchestrator import (  # noqa: E402
+    SniperAndOrchestrator,
+    SniperConfig,
+    classify_failure,
+    drop_tiers_up_to_vram,
+    filter_and_order_candidates,
+)
+from colab_studio.server import create_http_server  # noqa: E402
+from colab_studio.ui.renderer import render_studio_html  # noqa: E402
+from mcp_server.server import APP_URI, ColabStudioMcpServer  # noqa: E402
+
+
+class TestColabStudioEndToEnd(unittest.TestCase):
+    def test_01_catalog_and_upstream_attribution(self) -> None:
+        self.assertEqual(UPSTREAM_ATTRIBUTION["inspired_by"], "cyscjl/agy-colab-panel")
+        cat = json.loads(render_catalog_output("json"))
+        for pid in ("colab", "hardware", "training", "inference", "rl"):
+            self.assertIn(pid, cat["profiles"])
+            self.assertIn(pid, PROFILES)
+        self.assertGreaterEqual(len(cat["metrics"]), 33)
+        for mk, meta in cat["metrics"].items():
+            self.assertTrue(meta.get("value"), f"{mk} missing Hover value guide")
+            self.assertTrue(meta.get("healthy"), f"{mk} missing Hover healthy guide")
+            self.assertTrue(meta.get("anomaly"), f"{mk} missing Hover anomaly guide")
+
+    def test_02_agy_colab_panel_bridge_interoperability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge_file = Path(td) / "bridge.json"
+            # Simulate existing bridge.json created by cyscjl/agy-colab-panel
+            bridge_file.write_text(
+                json.dumps({
+                    "account": {
+                        "tier": "PRO+",
+                        "cuBalance": 642.5,
+                        "burnRateHourly": 11.8,
+                        "eligibleGpus": ["H100", "A100", "L4", "T4"],
+                    }
+                }),
+                encoding="utf-8",
+            )
+            adapter = ColabAccountAdapter(bridge_path=bridge_file)
+            # Even when colab CLI is skipped/unavailable, bridge.json enriches account state
+            loaded = read_agy_bridge(bridge_file)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["account"]["cuBalance"], 642.5)
+
+            hub = StudioTelemetryHub(job_name="bridge-test", bridge_path=bridge_file, probe_colab=False)
+            hub._account["cu_balance"] = 640.0
+            hub._account["tier"] = "PRO+"
+            snap = hub.snapshot()
+            exported = json.loads(bridge_file.read_text(encoding="utf-8"))
+            self.assertEqual(exported["attribution"]["inspired_by"], "cyscjl/agy-colab-panel")
+            self.assertEqual(exported["account"]["cuBalance"], 640.0)
+            self.assertEqual(snap["attribution"]["upstream_url"], "https://github.com/cyscjl/agy-colab-panel")
+            _ = adapter
+
+    def test_03_dual_state_keepalive_idle_vs_busy(self) -> None:
+        busy_flag = {"busy": False}
+        ka = DualStateKeepAliveScheduler(interval_s=240.0)
+        ka.bind_session("studio-a100-12345", is_busy_fn=lambda: busy_flag["busy"])
+
+        st_idle = ka.pulse_once(execute_cli=False)
+        self.assertEqual(st_idle["last_mode"], "idle_silent_ping")
+        self.assertEqual(st_idle["ping_count"], 1)
+
+        busy_flag["busy"] = True
+        st_busy = ka.pulse_once(execute_cli=False)
+        self.assertEqual(st_busy["last_mode"], "busy_safe_probe")
+        self.assertEqual(st_busy["ping_count"], 2)
+        self.assertGreater(st_busy["idle_remaining_min"], 88.0)
+
+    def test_04_sniper_and_oom_tier_escalation(self) -> None:
+        cands = filter_and_order_candidates(["H100", "G4", "A100", "L4", "T4"], min_vram_gb=24.0)
+        self.assertEqual(cands, ["H100", "G4", "A100", "L4"])
+
+        self.assertEqual(classify_failure("RuntimeError: CUDA out of memory", True, 1, drop_on_oom=True), "oom_escalate")
+        self.assertEqual(classify_failure("HTTP 429 Too Many Requests", False, 1), "rate_limit_backoff")
+        self.assertEqual(classify_failure("HTTP 400 accelerator ineligible", False, 1), "entitlement_drop")
+        self.assertEqual(classify_failure("HTTP 503 capacity unavailable", False, 1), "capacity_retry")
+
+        kept, dropped = drop_tiers_up_to_vram(["H100", "G4", "A100", "L4", "T4"], "L4")
+        self.assertEqual(dropped, ["L4", "T4"])
+        self.assertEqual(kept, ["H100", "G4", "A100"])
+
+        orch = SniperAndOrchestrator()
+        orch.start_sniper(SniperConfig(candidates=["A100", "L4"], min_vram_gb=24.0), dry_run=True)
+        for _ in range(30):
+            if orch.status()["state"] == "ACQUIRED":
+                break
+            time.sleep(0.05)
+        self.assertEqual(orch.status()["state"], "ACQUIRED")
+        self.assertEqual(orch.status()["acquired_tier"], "A100")
+
+    def test_05_cross_metric_diagnostics_and_log_parser(self) -> None:
+        hub = StudioTelemetryHub(job_name="diag-suite", profile_arg="auto", probe_colab=False)
+        lines = [
+            "==== Stage 1: SFT & RL Joint Diagnostics ====",
+            "Allocated A100 session 'studio-a100-777' successfully",
+            "balance=812.40 CU",
+            "  File \"/workspace/train.py\", line 194: normal trace line train.py:194 should NOT create metric py",
+            '__GPU_TELEMETRY__ {"has_gpu":true,"actual_model":"NVIDIA A100-SXM4-40GB","vram_used_gb":10.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84,"sm_clock_mhz":1110,"ecc_dbe":1}',
+            '__GPU_TELEMETRY__ {"has_gpu":true,"vram_used_gb":11.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84}',
+            '__GPU_TELEMETRY__ {"has_gpu":true,"vram_used_gb":12.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84}',
+            '__GPU_TELEMETRY__ {"has_gpu":true,"vram_used_gb":13.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84}',
+            '__GPU_TELEMETRY__ {"has_gpu":true,"vram_used_gb":14.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84}',
+            '__GPU_TELEMETRY__ {"has_gpu":true,"vram_used_gb":15.0,"vram_total_gb":40.0,"gpu_util_pct":95,"mem_util_pct":86,"power_w":150,"power_limit_w":400,"temp_c":84}',
+            "step=1/100 loss=1.40 grad_norm=1.0 entropy=1.20 approx_kl=0.01",
+            "step=2/100 loss=1.20 grad_norm=1.1 entropy=0.90 approx_kl=0.012",
+            "step=3/100 loss=1.05 grad_norm=1.0 entropy=0.60 approx_kl=0.015",
+            "step=4/100 loss=0.95 grad_norm=1.2 entropy=0.30 approx_kl=0.018",
+            "step=5/100 loss=0.88 grad_norm=25.0 entropy=0.05 approx_kl=0.082 kv_cache_pct=95.5",
+        ]
+        for ln in lines:
+            hub.feed_line(ln)
+
+        snap = hub.snapshot()
+        self.assertNotIn("py", snap["metrics"])
+        self.assertIn("training", snap["active_profiles"])
+        self.assertIn("rl", snap["active_profiles"])
+        self.assertIn("inference", snap["active_profiles"])
+
+        diag_ids = {d["id"] for d in snap["diagnostics"]}
+        for expected in (
+            "ECC_DBE_CRITICAL",
+            "THERMAL_OR_THROTTLE",
+            "MEMORY_BOUND",
+            "VRAM_LEAK_SUSPECT",
+            "GRAD_NORM_SPIKE",
+            "RL_KL_SPIKE",
+            "RL_ENTROPY_COLLAPSE",
+            "KV_CACHE_SATURATED",
+        ):
+            self.assertIn(expected, diag_ids)
+
+        md = render_markdown_report(snap)
+        self.assertIn("1. 是否有卡", md)
+        self.assertIn("2. 什么卡", md)
+        self.assertIn("3. 运行状态", md)
+        self.assertIn("cyscjl/agy-colab-panel", md)
+
+    def test_06_html_csp_safety_and_http_server(self) -> None:
+        hub = StudioTelemetryHub(job_name="web-test", profile_arg="all", probe_colab=False)
+        sim = DemoWorkloadSimulator(hub)
+        sim.populate_initial_history(steps=12)
+
+        html = render_studio_html(hub.snapshot(), live_http=False)
+        self.assertIn("cyscjl/agy-colab-panel", html)
+        self.assertIn("真假负载叠加图", html)
+        # Strict CSP check: zero external script or stylesheet URLs
+        self.assertNotIn("<script src=", html)
+        self.assertNotIn("<link rel=\"stylesheet\"", html)
+
+        srv = create_http_server(hub, host="127.0.0.1", port=0, refresh_s=4)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with direct_opener.open(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(st["job_name"], "web-test")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/action",
+                data=json.dumps({"action": "toggle_keepalive", "enable": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with direct_opener.open(req, timeout=5) as resp2:
+                st2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertFalse(st2["keepalive"]["enabled"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_07_mcp_and_mcp_app_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mcp = ColabStudioMcpServer(data_dir=Path(td))
+            mcp.hub.probe_colab = False
+
+            init_res = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+            self.assertEqual(init_res["result"]["serverInfo"]["name"], "colab-studio")
+
+            res_list = mcp.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
+            self.assertEqual(res_list["result"]["resources"][0]["uri"], APP_URI)
+            self.assertEqual(res_list["result"]["resources"][0]["mimeType"], "text/html;profile=mcp-app")
+
+            res_read = mcp.handle_rpc({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": APP_URI}})
+            self.assertIn("Colab Studio", res_read["result"]["contents"][0]["text"])
+
+            tools_list = mcp.handle_rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+            open_tool = next(t for t in tools_list["result"]["tools"] if t["name"] == "open_colab_studio")
+            entrypoints = open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+            self.assertEqual({e["type"] for e in entrypoints}, {"aux_pane", "global"})
+
+            # Must handle empty `{}` arguments cleanly when launched from side-pane `+` menu
+            call_open = mcp.handle_rpc({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "open_colab_studio", "arguments": {"demo_mode": True}},
+            })
+            self.assertIn("structuredContent", call_open["result"])
+            mcp._ensure_demo(False)
+
+    def test_08_single_file_bundler_and_framework_hooks(self) -> None:
+        cb = StudioHFTrainerCallback()
+        ctrl = object()
+        self.assertIs(cb.on_train_begin(None, None, ctrl), ctrl)
+        tracker = StudioRLStepTracker(num_envs=2048)
+        tracker.mark_rollout_start()
+        tracker.mark_rollout_end()
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle_py = build_single_file_bundle(Path(td) / "colab_studio_single.py")
+            self.assertTrue(bundle_py.exists())
+            r = subprocess.run(
+                [sys.executable, str(bundle_py), "catalog", "--format", "json"],
+                capture_output=True,
+                text=True,
+                cwd=td,
+                timeout=20,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            parsed = json.loads(r.stdout)
+            self.assertIn("hardware", parsed["profiles"])
+
+            demo_html = Path(td) / "demo_preview.html"
+            r2 = subprocess.run(
+                [sys.executable, str(bundle_py), "demo", "--export-only", str(demo_html)],
+                capture_output=True,
+                text=True,
+                cwd=td,
+                timeout=20,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertTrue(demo_html.exists())
+            self.assertGreater(demo_html.stat().st_size, 25000)
+
+    def test_09_cli_session_parsing_and_regression_fixes(self) -> None:
+        from colab_studio.catalog import canonicalize_metric_key
+        from colab_studio.cli import main as cli_main
+
+        # 1. Bracketed session names from `colab sessions` must be stripped cleanly
+        parsed = ColabAccountAdapter._parse_sessions_output(
+            "[s2a-lib-mt-94487] gpu-a100-s-ass1c0 | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["name"], "s2a-lib-mt-94487")
+        self.assertEqual(parsed[0]["accelerator"], "A100")
+
+        # 2. `clipfrac` alias must resolve without leading-space bug
+        self.assertEqual(canonicalize_metric_key("clipfrac"), "clip_fraction")
+
+        # 3. `submit --min-balance` & `--no-drop-on-oom` & `python3 train.py` dry-run
+        rc = cli_main([
+            "submit",
+            "--accelerators", "A100,CPU",
+            "--min-balance", "80",
+            "--no-drop-on-oom",
+            "--dry-run",
+            "--", "python3", "train.py", "--epochs", "5",
+        ])
+        self.assertEqual(rc, 0)
+
+        # 4. Sniper ACQUIRED auto-binds & activates 4m Keep-Alive in hub.snapshot()
+        hub = StudioTelemetryHub(job_name="ka-autobind", probe_colab=False)
+        hub.sniper.start_sniper(SniperConfig(candidates=["A100"], auto_keepalive=True), dry_run=True)
+        for _ in range(30):
+            if hub.sniper.status()["state"] == "ACQUIRED":
+                break
+            time.sleep(0.05)
+        snap = hub.snapshot()
+        self.assertTrue(snap["keepalive"]["enabled"])
+        self.assertEqual(snap["keepalive"]["target_session"], snap["gpu"]["session_name"])
+        hub.keepalive.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

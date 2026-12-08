@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-studio"
+version = "1.0.0"
+description = "Universal Google Colab & GPU Compute Orchestrator, Keep-Alive, Real-Time Telemetry & Bottleneck Diagnostics Studio (Antigravity Plugin + Standalone CLI/Web). Inspired by cyscjl/agy-colab-panel."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+  {name = "Colab Studio Contributors"}
+]
+keywords = [
+  "google-colab",
+  "gpu-telemetry",
+  "antigravity",
+  "mcp",
+  "mcp-app",
+  "deep-learning",
+  "reinforcement-learning",
+  "vllm",
+  "observability",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Monitoring",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/colab-studio/colab-studio"
+"Upstream Inspiration (agy-colab-panel)" = "https://github.com/cyscjl/agy-colab-panel"
+
+[project.scripts]
+colab-studio = "colab_studio.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["colab_studio*", "mcp_server*"]
+
+[tool.setuptools.package-data]
+colab_studio = ["ui/*.html", "ui/*.css", "ui/*.js"]

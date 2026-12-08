@@ -1,0 +1,11 @@
+{
+  "name": "colab-studio",
+  "displayName": "Colab Studio",
+  "description": "Universal Google Colab & GPU Compute Orchestrator, 4-min Dual-State Keep-Alive, Sniper Auto-Queue & Real-Time Telemetry Diagnostics Studio (inspired by cyscjl/agy-colab-panel).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Colab Studio and check my current Colab GPU status, CU balance, and active curves",
+    "Select the best monitoring profiles from the Colab Studio catalog for an RL / GRPO training job",
+    "Start Sniper auto-queue for A100 -> L4 (min 24GB VRAM, drop-on-OOM enabled) with 4-minute Keep-Alive"
+  ]
+}

@@ -1,0 +1,778 @@
+"""
+Unified Telemetry Hub, Incremental Log Parser & Markdown Snapshot Renderer.
+
+Ingests:
+  1. Incremental log stream (`__GPU_TELEMETRY__`, `__METRIC__`, `key=value`,
+     `Stage N: ...`, `step X/Y`, `Alloc round X/Y`, `Allocated <GPU> session`)
+  2. Optional live `colab` CLI account/session status & remote piggyback probe
+  3. Optional local `nvidia-smi` hardware polling (for GPU workstations / inside Colab)
+  4. `DualStateKeepAliveScheduler` + `SniperAndOrchestrator` + `bridge.json` sync
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Sequence
+
+from . import UPSTREAM_ATTRIBUTION, __version__
+from .account import ColabAccountAdapter, atomic_write_json, build_subprocess_env, now_iso, write_agy_bridge
+from .catalog import (
+    ACCELERATOR_SPECS,
+    GPU_TELEMETRY_MARKER,
+    METRIC_CATALOG,
+    METRIC_LINE_MARKER,
+    PROFILES,
+    REMOTE_GPU_PROBE_SNIPPET,
+    SCHEMA_VERSION,
+    ascii_sparkline,
+    canonicalize_metric_key,
+    get_metric_meta,
+    resolve_profiles,
+)
+from .diagnostics import evaluate_diagnostics
+from .keepalive import DualStateKeepAliveScheduler
+from .orchestrator import SniperAndOrchestrator, SniperConfig
+
+_RE_STAGE = re.compile(r"={3,}\s*(Stage\s+\d+\s*:\s*.+?)\s*={3,}", re.I)
+_RE_PROGRESS_FRAC = re.compile(r"\b(?:step|epoch|ep|iter|trial|update)\s*[=:]?\s*(\d+)\s*/\s*(\d+)\b", re.I)
+_RE_PROGRESS_PCT = re.compile(r"\b(\d{1,3}(?:\.\d+)?)\s*%")
+_RE_ALLOC_ROUND = re.compile(
+    r"(?:Alloc round|Round)\s+(\d+)/(\d+)(?:.*?(?:gpu|trying|Phase\d*:)\s*([A-Za-z0-9_]+))?",
+    re.I,
+)
+_RE_ALLOC_ROUND_PREFIX = re.compile(
+    r"\[[^\]]*?:([A-Za-z0-9_]+)\]\s+Alloc round\s+(\d+)/(\d+)",
+    re.I,
+)
+_RE_ALLOC_OK = re.compile(r"Allocated\s+([A-Za-z0-9_]+)\s+session\s+'([^']+)'", re.I)
+_RE_STOP_SESS = re.compile(r"Stopping\s+([A-Za-z0-9_]+)?\s*session\s+'([^']+)'", re.I)
+_RE_CU_BAL = re.compile(r"\bbalance\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:CU|CCU|compute units)?\b", re.I)
+_RE_ERROR = re.compile(
+    r"\b(Traceback|CUDA out of memory|OutOfMemoryError|OOM_VRAM_WALL|RuntimeError|Xid|NaN|Transient SSL)\b",
+    re.I,
+)
+# Require `=` OR `: ` (colon followed by whitespace) so `train.py:142` is never misparsed!
+_RE_KV_METRIC = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9_/-]{1,28})(?:\s*=\s*|:\s+)([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(ms|s|W|C|°C|GB|MB|%|J|Hz|tok/s|it/s)?\b"
+)
+_IGNORED_KEYS = {
+    "rc", "pid", "port", "seed", "offset", "timeout", "attempt", "round",
+    "task", "task_id", "active", "off", "s2a_log_offset", "p0_off", "n",
+    "line", "shards", "py", "cpp", "http", "https", "code", "status", "epoch", "ep", "step", "iter", "trial",
+}
+
+
+def compute_heartbeat_health(age_s: Optional[float]) -> str:
+    if age_s is None:
+        return "UNKNOWN"
+    if age_s <= 90.0:
+        return "LIVE"
+    if age_s <= 240.0:
+        return "LAGGING"
+    return "STALE"
+
+
+def probe_local_nvidia_smi(timeout_s: float = 4.0) -> Dict[str, Any]:
+    """Query local `nvidia-smi` for 9+ hardware fields (safe no-op on macOS/CPU)."""
+    q = ",".join([
+        "name", "memory.used", "memory.total", "utilization.gpu", "utilization.memory",
+        "power.draw", "power.limit", "temperature.gpu", "clocks.sm",
+        "clocks_event_reasons.active", "ecc.errors.uncorrected.volatile.total",
+    ])
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return {"has_gpu": False}
+        parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+
+        def _f(i: int) -> Optional[float]:
+            try:
+                v = parts[i]
+                return None if v in ("", "N/A", "[N/A]", "[Not Supported]") else float(v)
+            except Exception:
+                return None
+
+        mu, mt = _f(1), _f(2)
+        pw, pl = _f(5), _f(6)
+        thr = parts[9] if len(parts) > 9 and parts[9] not in ("", "N/A", "[N/A]", "[Not Supported]", "0x0000000000000000") else None
+        ecc = _f(10)
+        return {
+            "has_gpu": True,
+            "actual_model": parts[0] if parts else None,
+            "vram_used_gb": round(mu / 1024.0, 2) if mu is not None else None,
+            "vram_total_gb": round(mt / 1024.0, 2) if mt is not None else None,
+            "vram_alloc_pct": round(mu / mt * 100.0, 1) if (mu is not None and mt and mt > 0) else None,
+            "gpu_util_pct": _f(3),
+            "mem_util_pct": _f(4),
+            "power_w": pw,
+            "power_limit_w": pl,
+            "power_tdp_pct": round(pw / pl * 100.0, 1) if (pw is not None and pl and pl > 0) else None,
+            "temp_c": _f(7),
+            "sm_clock_mhz": _f(8),
+            "throttle_reasons": thr,
+            "ecc_dbe": int(ecc) if ecc is not None else 0,
+        }
+    except Exception:
+        return {"has_gpu": False}
+
+
+def emit_metric(metrics_dict: Dict[str, Any], step: Optional[int] = None) -> None:
+    """1-line helper any user script can import to emit structured metrics."""
+    payload = dict(metrics_dict)
+    if step is not None and "step" not in payload:
+        payload["step"] = step
+    print(f"{METRIC_LINE_MARKER} {json.dumps(payload, ensure_ascii=False)}", flush=True)
+
+
+def emit_gpu_telemetry() -> Dict[str, Any]:
+    """1-line helper any user script can import on a GPU machine to emit 9-field telemetry."""
+    hw = probe_local_nvidia_smi()
+    print(f"{GPU_TELEMETRY_MARKER} {json.dumps(hw, ensure_ascii=False)}", flush=True)
+    return hw
+
+
+class StudioTelemetryHub:
+    """Thread-safe live telemetry aggregator, diagnosis runner & state bridge."""
+
+    def __init__(
+        self,
+        job_name: str = "colab-studio",
+        log_path: Optional[Path] = None,
+        status_json_path: Optional[Path] = None,
+        bridge_path: Optional[Path] = None,
+        live_dir: Optional[Path] = None,
+        profile_arg: str = "auto",
+        selected_metrics: Optional[Sequence[str]] = None,
+        custom_catalog: Optional[Dict[str, Dict[str, Any]]] = None,
+        probe_colab: bool = True,
+        probe_remote_gpu: bool = False,
+        probe_local_hw: bool = False,
+        colab_poll_interval_s: float = 25.0,
+        proxy_url: Optional[str] = None,
+        max_points: int = 400,
+    ) -> None:
+        self.job_name = job_name
+        self.log_path = log_path
+        self.status_json_path = status_json_path
+        self.bridge_path = bridge_path
+        self.live_dir = live_dir
+        self.custom_catalog = custom_catalog or {}
+        self.probe_colab = probe_colab
+        self.probe_remote_gpu = probe_remote_gpu
+        self.probe_local_hw = probe_local_hw
+        self.colab_poll_interval_s = max(5.0, float(colab_poll_interval_s))
+        self.max_points = max_points
+
+        init_profs, auto_mode = resolve_profiles(profile_arg)
+        self._lock = threading.RLock()
+        self._active_profiles: List[str] = init_profs
+        self._auto_profile_mode: bool = auto_mode
+        self._pinned_metrics: List[str] = [canonicalize_metric_key(m) for m in (selected_metrics or []) if m]
+
+        self.account_adapter = ColabAccountAdapter(proxy_url=proxy_url, bridge_path=bridge_path)
+        self.keepalive = DualStateKeepAliveScheduler(
+            proxy_url=proxy_url,
+            on_event=lambda kind, msg: self.record_event(kind, msg),
+        )
+        self.sniper = SniperAndOrchestrator(
+            account_adapter=self.account_adapter,
+            on_log=lambda line: self.feed_line(line),
+        )
+
+        # Incremental log file cursor
+        self._log_offset: int = 0
+        self._sample_idx: int = 0
+        self._last_heartbeat_epoch: Optional[float] = None
+        self._last_colab_poll_epoch: float = 0.0
+        self._command: Optional[str] = None
+
+        # Core 4-dimension state
+        self._gpu: Dict[str, Any] = {
+            "has_gpu": False,
+            "allocation_state": "NO_GPU",
+            "requested_tier": None,
+            "actual_model": None,
+            "vram_used_gb": None,
+            "vram_total_gb": None,
+            "vram_alloc_pct": None,
+            "gpu_util_pct": None,
+            "mem_util_pct": None,
+            "power_w": None,
+            "power_limit_w": None,
+            "power_tdp_pct": None,
+            "temp_c": None,
+            "sm_clock_mhz": None,
+            "throttle_reasons": None,
+            "ecc_dbe": 0,
+            "session_name": None,
+            "alloc_round": None,
+            "alloc_max_rounds": None,
+        }
+        self._account: Dict[str, Any] = {
+            "tier": "UNKNOWN",
+            "cu_balance": None,
+            "cu_burn_rate_per_hr": None,
+            "estimated_remaining_hours": None,
+            "active_sessions": 0,
+            "eligible_gpus": [],
+            "eligible_tpus": [],
+            "proxy_mode": "direct",
+        }
+        self._runtime: Dict[str, Any] = {
+            "status": "IDLE",
+            "current_stage": None,
+            "current_task": None,
+            "progress_current": None,
+            "progress_total": None,
+            "progress_pct": None,
+            "eta_s": None,
+            "error_count": 0,
+            "exit_code": None,
+        }
+        self._stages: Dict[str, Dict[str, Any]] = {}
+        self._hw_series: Deque[Dict[str, Any]] = collections.deque(maxlen=max_points)
+        self._cu_series: Deque[Dict[str, Any]] = collections.deque(maxlen=max_points)
+        self._metrics: Dict[str, Deque[Dict[str, Any]]] = {}
+        self._events: Deque[Dict[str, str]] = collections.deque(maxlen=100)
+        self._log_tail: Deque[str] = collections.deque(maxlen=160)
+        self._started_epoch: float = time.time()
+
+    def attach_command(self, cmd_str: str) -> None:
+        with self._lock:
+            self._command = cmd_str
+            self._runtime["status"] = "RUNNING"
+            self._last_heartbeat_epoch = time.time()
+        self.record_event("start", f"启动托管进程: {cmd_str}")
+
+    def mark_command_exited(self, rc: int) -> None:
+        with self._lock:
+            self._runtime["exit_code"] = rc
+            self._runtime["status"] = "COMPLETED" if rc == 0 else "ERROR"
+            if rc == 0 and self._runtime.get("progress_pct") is None:
+                self._runtime["progress_pct"] = 100.0
+        self.record_event("exit", f"托管命令退出 (rc={rc})")
+
+    def configure_view(
+        self,
+        profiles: Optional[Sequence[str]] = None,
+        pinned_metrics: Optional[Sequence[str]] = None,
+        auto_mode: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if profiles is not None:
+                valid = [p for p in profiles if p in PROFILES]
+                if valid:
+                    self._active_profiles = valid
+            if pinned_metrics is not None:
+                self._pinned_metrics = [canonicalize_metric_key(m) for m in pinned_metrics if m]
+            if auto_mode is not None:
+                self._auto_profile_mode = bool(auto_mode)
+        return {
+            "active_profiles": list(self._active_profiles),
+            "pinned_metrics": list(self._pinned_metrics),
+            "auto_profile_mode": self._auto_profile_mode,
+        }
+
+    def record_event(self, kind: str, message: str, ts: Optional[str] = None) -> None:
+        with self._lock:
+            self._events.append({"ts": ts or now_iso(), "kind": kind, "message": message[:220]})
+
+    def ingest_hardware_sample(self, hw: Dict[str, Any], ts: Optional[str] = None) -> None:
+        stamp = ts or now_iso()
+        with self._lock:
+            self._last_heartbeat_epoch = time.time()
+            if hw.get("has_gpu") is False:
+                return
+            self._gpu["has_gpu"] = True
+            if self._gpu["allocation_state"] in ("NO_GPU", "QUEUING", "STOPPED"):
+                self._gpu["allocation_state"] = "ALLOCATED_RUNNING"
+            if self._runtime["status"] == "IDLE":
+                self._runtime["status"] = "RUNNING"
+
+            for field in (
+                "actual_model", "vram_used_gb", "vram_total_gb", "vram_alloc_pct",
+                "gpu_util_pct", "mem_util_pct", "power_w", "power_limit_w",
+                "power_tdp_pct", "temp_c", "sm_clock_mhz", "throttle_reasons", "ecc_dbe",
+            ):
+                if hw.get(field) is not None:
+                    self._gpu[field] = hw[field]
+
+            # Compute derived % if missing
+            if self._gpu.get("vram_alloc_pct") is None and self._gpu.get("vram_used_gb") is not None and self._gpu.get("vram_total_gb"):
+                self._gpu["vram_alloc_pct"] = round(
+                    float(self._gpu["vram_used_gb"]) / float(self._gpu["vram_total_gb"]) * 100.0, 1
+                )
+            if self._gpu.get("power_tdp_pct") is None and self._gpu.get("power_w") is not None:
+                lim = self._gpu.get("power_limit_w")
+                if not lim and self._gpu.get("requested_tier") in ACCELERATOR_SPECS:
+                    lim = ACCELERATOR_SPECS[self._gpu["requested_tier"]].get("tdp_w")
+                if lim and float(lim) > 0:
+                    self._gpu["power_tdp_pct"] = round(float(self._gpu["power_w"]) / float(lim) * 100.0, 1)
+
+            self._sample_idx += 1
+            pt = {"idx": self._sample_idx, "ts": stamp}
+            for k in (
+                "gpu_util_pct", "power_tdp_pct", "power_w", "mem_util_pct",
+                "vram_alloc_pct", "vram_used_gb", "temp_c", "sm_clock_mhz", "ecc_dbe",
+            ):
+                if self._gpu.get(k) is not None:
+                    pt[k] = self._gpu[k]
+            self._hw_series.append(pt)
+        self.keepalive.notify_activity()
+
+    def ingest_metric_point(self, key: str, value: float, step: Optional[int] = None, ts: Optional[str] = None) -> None:
+        canon = canonicalize_metric_key(key)
+        if canon in _IGNORED_KEYS:
+            return
+        stamp = ts or now_iso()
+        with self._lock:
+            self._last_heartbeat_epoch = time.time()
+            if canon == "cu_balance":
+                self._account["cu_balance"] = float(value)
+                self._cu_series.append({"x": len(self._cu_series) + 1, "y": float(value), "ts": stamp})
+                return
+            if canon == "cu_burn_rate":
+                self._account["cu_burn_rate_per_hr"] = float(value)
+                return
+
+            dq = self._metrics.setdefault(canon, collections.deque(maxlen=self.max_points))
+            x_val = int(step) if step is not None else (dq[-1]["x"] + 1 if dq else 1)
+            dq.append({"x": x_val, "y": round(float(value), 6), "ts": stamp})
+
+            if self._auto_profile_mode:
+                meta = get_metric_meta(canon, self.custom_catalog)
+                prof = meta.get("profile")
+                if prof in PROFILES and prof not in self._active_profiles:
+                    self._active_profiles.append(prof)
+        self.keepalive.notify_activity()
+
+    def feed_line(self, raw_line: str) -> None:
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            return
+        stamp = now_iso()
+        with self._lock:
+            self._log_tail.append(line)
+            self._last_heartbeat_epoch = time.time()
+            if self._runtime["status"] == "IDLE":
+                self._runtime["status"] = "RUNNING"
+
+        # 1. Structured __GPU_TELEMETRY__
+        g_idx = line.find(GPU_TELEMETRY_MARKER)
+        if g_idx >= 0:
+            try:
+                obj = json.loads(line[g_idx + len(GPU_TELEMETRY_MARKER):].strip())
+                if isinstance(obj, dict):
+                    self.ingest_hardware_sample(obj, ts=stamp)
+                    return
+            except Exception:
+                pass
+
+        # 2. Structured __METRIC__
+        m_idx = line.find(METRIC_LINE_MARKER)
+        if m_idx >= 0:
+            try:
+                obj = json.loads(line[m_idx + len(METRIC_LINE_MARKER):].strip())
+                if isinstance(obj, dict):
+                    step_val = int(obj["step"]) if isinstance(obj.get("step"), (int, float)) else None
+                    for k, v in obj.items():
+                        if k in ("step", "ts", "stage", "series") or not isinstance(v, (int, float)) or isinstance(v, bool):
+                            continue
+                        self.ingest_metric_point(k, float(v), step=step_val, ts=stamp)
+                    return
+            except Exception:
+                pass
+
+        # 3. Stage transitions
+        m_st = _RE_STAGE.search(line)
+        if m_st and "===" in line:
+            st_title = m_st.group(1).strip()
+            sid = st_title.split(":")[0].strip()
+            with self._lock:
+                for prev in self._stages.values():
+                    if prev["status"] == "RUNNING":
+                        prev["status"] = "DONE"
+                self._stages[sid] = {"id": sid, "name": st_title, "status": "RUNNING"}
+                self._runtime["current_stage"] = st_title
+            self.record_event("stage", f"进入阶段 {st_title}", ts=stamp)
+
+        # 4. Allocation queuing / session acquisition / teardown
+        m_arp = _RE_ALLOC_ROUND_PREFIX.search(line)
+        m_ar = _RE_ALLOC_ROUND.search(line)
+        if m_arp or m_ar:
+            if m_arp:
+                tier = m_arp.group(1).upper()
+                rnd, max_r = int(m_arp.group(2)), int(m_arp.group(3))
+            else:
+                assert m_ar is not None
+                rnd, max_r = int(m_ar.group(1)), int(m_ar.group(2))
+                tier = (m_ar.group(3) or self._gpu.get("requested_tier") or "GPU").upper()
+            with self._lock:
+                self._gpu["has_gpu"] = False
+                self._gpu["allocation_state"] = "QUEUING"
+                self._gpu["requested_tier"] = tier
+                self._gpu["alloc_round"] = rnd
+                self._gpu["alloc_max_rounds"] = max_r
+                self._runtime["current_task"] = f"排队申请 {tier} (第 {rnd}/{max_r} 轮)"
+
+        m_ok = _RE_ALLOC_OK.search(line)
+        if m_ok:
+            tier, sess = m_ok.group(1).upper(), m_ok.group(2)
+            spec = ACCELERATOR_SPECS.get(tier, {})
+            with self._lock:
+                self._gpu["has_gpu"] = True
+                self._gpu["allocation_state"] = "ALLOCATED_RUNNING"
+                self._gpu["requested_tier"] = tier
+                self._gpu["actual_model"] = spec.get("label", tier)
+                self._gpu["vram_total_gb"] = spec.get("vram_gb")
+                self._gpu["vram_used_gb"] = None
+                self._gpu["vram_alloc_pct"] = None
+                self._gpu["power_limit_w"] = spec.get("tdp_w")
+                self._gpu["power_w"] = None
+                self._gpu["power_tdp_pct"] = None
+                self._gpu["session_name"] = sess
+                self._gpu["alloc_round"] = None
+                self._gpu["alloc_max_rounds"] = None
+                self._account["active_sessions"] = max(1, int(self._account.get("active_sessions") or 0))
+            self.keepalive.bind_session(sess, is_busy_fn=self._is_runtime_busy)
+            self.record_event("allocated", f"拿卡成功: {tier} (Session={sess})", ts=stamp)
+
+        m_stop = _RE_STOP_SESS.search(line)
+        if m_stop:
+            sess = m_stop.group(2)
+            with self._lock:
+                self._gpu["has_gpu"] = False
+                self._gpu["allocation_state"] = "STOPPED"
+                if self._gpu.get("session_name") == sess:
+                    self._gpu["session_name"] = None
+                self._account["active_sessions"] = 0
+            self.keepalive.bind_session(None)
+            self.record_event("stopped", f"已释放会话 {sess}", ts=stamp)
+
+        # 5. CU Balance mentions
+        m_cu = _RE_CU_BAL.search(line)
+        if m_cu:
+            self.ingest_metric_point("cu_balance", float(m_cu.group(1)), ts=stamp)
+
+        # 6. Progress fraction (`step 120/1000`) or percentage
+        step_for_kv: Optional[int] = None
+        m_pf = _RE_PROGRESS_FRAC.search(line)
+        if m_pf:
+            cur, tot = int(m_pf.group(1)), int(m_pf.group(2))
+            step_for_kv = cur
+            if tot > 0 and cur <= tot:
+                pct = round(cur / tot * 100.0, 1)
+                elapsed = max(1.0, time.time() - self._started_epoch)
+                eta = int(round(elapsed * (tot - cur) / max(1, cur))) if cur > 0 else None
+                with self._lock:
+                    self._runtime["progress_current"] = cur
+                    self._runtime["progress_total"] = tot
+                    self._runtime["progress_pct"] = pct
+                    self._runtime["eta_s"] = eta
+                    self._runtime["current_task"] = line.strip()[:140]
+        else:
+            m_pct = _RE_PROGRESS_PCT.search(line)
+            if m_pct and any(w in line.lower() for w in ("progress", "it/s", "s/it", "|", "[")):
+                pct = min(100.0, float(m_pct.group(1)))
+                with self._lock:
+                    self._runtime["progress_pct"] = round(pct, 1)
+
+        # 7. Error / OOM detection
+        if _RE_ERROR.search(line):
+            with self._lock:
+                self._runtime["error_count"] = int(self._runtime.get("error_count") or 0) + 1
+            if "OOM" in line.upper() or "OUT OF MEMORY" in line.upper():
+                self.record_event("oom", f"检测到显存溢出 (OOM): {line.strip()[:140]}", ts=stamp)
+
+        # 8. Unstructured key=value metric discovery
+        for match in _RE_KV_METRIC.finditer(line):
+            raw_k, raw_v = match.group(1), match.group(2)
+            canon = canonicalize_metric_key(raw_k)
+            if canon in _IGNORED_KEYS:
+                continue
+            try:
+                val = float(raw_v)
+            except ValueError:
+                continue
+            if canon in ("vram_used_gb", "power_w", "temp_c", "gpu_util_pct", "mem_util_pct", "sm_clock_mhz"):
+                self.ingest_hardware_sample({"has_gpu": True, canon: val}, ts=stamp)
+            else:
+                self.ingest_metric_point(canon, val, step=step_for_kv, ts=stamp)
+
+    def _is_runtime_busy(self) -> bool:
+        with self._lock:
+            if self._runtime.get("status") != "RUNNING":
+                return False
+            if self._last_heartbeat_epoch is None:
+                return False
+            return (time.time() - self._last_heartbeat_epoch) < 60.0
+
+    def _refresh_inputs(self, force_colab: bool = False) -> None:
+        # 1. Incremental read from watched log file
+        if self.log_path and self.log_path.exists():
+            try:
+                size = self.log_path.stat().st_size
+                if size < self._log_offset:
+                    self._log_offset = 0
+                if size > self._log_offset:
+                    with self.log_path.open("rb") as fh:
+                        fh.seek(self._log_offset)
+                        chunk = fh.read()
+                        self._log_offset = fh.tell()
+                    for ln in chunk.decode("utf-8", errors="replace").splitlines():
+                        self.feed_line(ln)
+            except Exception:
+                pass
+
+        # 2. Merge structured status.json if configured
+        if self.status_json_path and self.status_json_path.exists():
+            try:
+                st = json.loads(self.status_json_path.read_text(encoding="utf-8"))
+                if isinstance(st, dict):
+                    with self._lock:
+                        if isinstance(st.get("gpu"), dict):
+                            for k, v in st["gpu"].items():
+                                if v is not None:
+                                    self._gpu[k] = v
+                        if isinstance(st.get("account"), dict):
+                            for k, v in st["account"].items():
+                                if v is not None:
+                                    self._account[k] = v
+                        if isinstance(st.get("runtime"), dict):
+                            for k, v in st["runtime"].items():
+                                if v is not None:
+                                    self._runtime[k] = v
+            except Exception:
+                pass
+
+        # 3. Local GPU hardware poll if enabled
+        if self.probe_local_hw:
+            hw = probe_local_nvidia_smi()
+            if hw.get("has_gpu"):
+                self.ingest_hardware_sample(hw)
+
+        # 4. Periodic Colab CLI / bridge.json poll
+        now = time.time()
+        if self.probe_colab and (force_colab or (now - self._last_colab_poll_epoch >= self.colab_poll_interval_s)):
+            self._last_colab_poll_epoch = now
+            acct = self.account_adapter.query_live()
+            with self._lock:
+                if acct.tier != "UNKNOWN":
+                    self._account["tier"] = acct.tier
+                if acct.cu_burn_rate_per_hr is not None:
+                    self._account["cu_burn_rate_per_hr"] = acct.cu_burn_rate_per_hr
+                if acct.estimated_remaining_hours is not None:
+                    self._account["estimated_remaining_hours"] = acct.estimated_remaining_hours
+                if acct.eligible_gpus:
+                    self._account["eligible_gpus"] = acct.eligible_gpus
+                if acct.eligible_tpus:
+                    self._account["eligible_tpus"] = acct.eligible_tpus
+                self._account["proxy_mode"] = acct.proxy_mode
+                if acct.source != "none":
+                    self._account["active_sessions"] = acct.active_sessions
+                if acct.sessions and not self._gpu.get("session_name"):
+                    s0 = acct.sessions[0]
+                    self._gpu["session_name"] = s0["name"]
+                    self._gpu["has_gpu"] = True
+                    self._gpu["allocation_state"] = "ALLOCATED_RUNNING"
+                    if s0.get("accelerator"):
+                        self._gpu["requested_tier"] = s0["accelerator"]
+                        spec = ACCELERATOR_SPECS.get(s0["accelerator"], {})
+                        self._gpu["actual_model"] = self._gpu.get("actual_model") or spec.get("label")
+                        self._gpu["vram_total_gb"] = self._gpu.get("vram_total_gb") or spec.get("vram_gb")
+                    self.keepalive.bind_session(s0["name"], is_busy_fn=self._is_runtime_busy)
+            if acct.cu_balance is not None:
+                self.ingest_metric_point("cu_balance", acct.cu_balance)
+
+            # Optional active remote GPU probe via `colab exec` (stdin)
+            sess = self._gpu.get("session_name")
+            if self.probe_remote_gpu and sess and self.account_adapter.has_colab_cli():
+                env = build_subprocess_env(self.account_adapter.proxy_url)
+                try:
+                    r = subprocess.run(
+                        ["colab", "exec", "-s", sess, "--timeout", "20"],
+                        input=REMOTE_GPU_PROBE_SNIPPET + "\n",
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        env=env,
+                    )
+                    for ln in (r.stdout or "").splitlines():
+                        if GPU_TELEMETRY_MARKER in ln:
+                            self.feed_line(ln)
+                except Exception:
+                    pass
+
+    def snapshot(self, force_colab: bool = False) -> Dict[str, Any]:
+        self._refresh_inputs(force_colab=force_colab)
+        with self._lock:
+            hb_age = round(time.time() - self._last_heartbeat_epoch, 1) if self._last_heartbeat_epoch else None
+            hb_health = compute_heartbeat_health(hb_age)
+
+            sniper_st = self.sniper.status()
+            if sniper_st["state"] == "QUEUING":
+                self._gpu["allocation_state"] = "QUEUING"
+                self._gpu["requested_tier"] = sniper_st["current_target"]
+                self._gpu["alloc_round"] = sniper_st["current_round"]
+                self._gpu["alloc_max_rounds"] = sniper_st["max_rounds"]
+            elif sniper_st["state"] == "ACQUIRED" and sniper_st["acquired_session"]:
+                prev_sess = self._gpu.get("session_name")
+                self._gpu["has_gpu"] = True
+                self._gpu["allocation_state"] = "ALLOCATED_RUNNING"
+                self._gpu["session_name"] = sniper_st["acquired_session"]
+                self._gpu["requested_tier"] = sniper_st["acquired_tier"]
+                if prev_sess != sniper_st["acquired_session"]:
+                    self.keepalive.bind_session(sniper_st["acquired_session"], is_busy_fn=self._is_runtime_busy)
+                    if sniper_st.get("auto_keepalive") and not self.keepalive.status().get("enabled"):
+                        self.keepalive.start(sniper_st["acquired_session"])
+
+            if self._runtime["status"] == "RUNNING" and hb_health == "STALE" and self._gpu["has_gpu"]:
+                alloc_state = "STALE_UNKNOWN"
+            else:
+                alloc_state = self._gpu["allocation_state"]
+
+            gpu_copy = dict(self._gpu)
+            gpu_copy["allocation_state"] = alloc_state
+
+            rt_copy = dict(self._runtime)
+            rt_copy["heartbeat_age_s"] = hb_age
+            rt_copy["heartbeat_health"] = hb_health
+
+            metrics_dict = {k: list(v) for k, v in self._metrics.items()}
+            snap: Dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "studio_version": __version__,
+                "attribution": UPSTREAM_ATTRIBUTION,
+                "updated_at": now_iso(),
+                "job_name": self.job_name,
+                "command": self._command,
+                "log_path": str(self.log_path) if self.log_path else None,
+                "active_profiles": list(self._active_profiles),
+                "pinned_metrics": list(self._pinned_metrics),
+                "auto_profile_mode": self._auto_profile_mode,
+                "gpu": gpu_copy,
+                "account": dict(self._account),
+                "runtime": rt_copy,
+                "keepalive": self.keepalive.status(),
+                "sniper": sniper_st,
+                "stages": list(self._stages.values()),
+                "hw_series": list(self._hw_series),
+                "cu_series": list(self._cu_series),
+                "metrics": metrics_dict,
+                "events": list(self._events),
+                "log_tail": list(self._log_tail)[-80:],
+            }
+
+        snap["diagnostics"] = evaluate_diagnostics(snap)
+
+        # Persist live artifacts & agy-colab-panel compatible bridge.json if configured
+        if self.live_dir:
+            try:
+                atomic_write_json(self.live_dir / "status.json", snap)
+                (self.live_dir / "STATUS.md").write_text(render_markdown_report(snap), encoding="utf-8")
+            except Exception:
+                pass
+        if self.bridge_path:
+            try:
+                write_agy_bridge(self.bridge_path, snap)
+            except Exception:
+                pass
+        return snap
+
+
+def render_markdown_report(snap: Dict[str, Any]) -> str:
+    """Render the mandatory 4-element Colab observability report with ASCII sparklines."""
+    g = snap.get("gpu") or {}
+    a = snap.get("account") or {}
+    r = snap.get("runtime") or {}
+    ka = snap.get("keepalive") or {}
+    diags = snap.get("diagnostics") or []
+
+    badge_map = {
+        "ALLOCATED_RUNNING": "🟢 有卡 · 运行中 (ALLOCATED_RUNNING)",
+        "ALLOCATED_IDLE": "🔵 有卡 · 空闲待命 (ALLOCATED_IDLE)",
+        "QUEUING": "🟡 无卡 · Sniper 排队申请中 (QUEUING)",
+        "NO_GPU": "⚪ 无卡 (NO_GPU)",
+        "STOPPED": "⚪ 已安全释放 (STOPPED)",
+        "STALE_UNKNOWN": "🔴 心跳超时/状态不明 (STALE_UNKNOWN)",
+        "ERROR_ABORTED": "🔴 异常中止 (ERROR_ABORTED)",
+    }
+    state_str = badge_map.get(g.get("allocation_state", "NO_GPU"), str(g.get("allocation_state")))
+    sess_str = g.get("session_name") or (
+        f"第 {g.get('alloc_round')}/{g.get('alloc_max_rounds')} 轮" if g.get("alloc_round") else "无"
+    )
+    vram_str = (
+        f"{g['vram_used_gb']} / {g['vram_total_gb']} GB ({g.get('vram_alloc_pct', '—')}%)"
+        if (g.get("vram_used_gb") is not None and g.get("vram_total_gb") is not None)
+        else (f"{g['vram_total_gb']} GB (标称)" if g.get("vram_total_gb") else "—")
+    )
+    hw_str = " · ".join(
+        x for x in [
+            f"GPU {g['gpu_util_pct']}%" if g.get("gpu_util_pct") is not None else "",
+            f"MemBW {g['mem_util_pct']}%" if g.get("mem_util_pct") is not None else "",
+            f"Power {g['power_w']}W ({g.get('power_tdp_pct', '—')}% TDP)" if g.get("power_w") is not None else "",
+            f"Temp {g['temp_c']}°C" if g.get("temp_c") is not None else "",
+        ] if x
+    ) or "—"
+    cu_str = f"{a['cu_balance']:.2f} CU" if a.get("cu_balance") is not None else "—"
+    if a.get("cu_burn_rate_per_hr"):
+        cu_str += f" (-{a['cu_burn_rate_per_hr']:.2f}/hr)"
+
+    lines = [
+        f"## ⚡ Colab Studio 实时状态 (`{snap.get('job_name')}`) · Profiles: `{','.join(snap.get('active_profiles', []))}`",
+        "",
+        f"- **1. 是否有卡**：**{state_str}** | Session：`{sess_str}` | 活跃会话：`{a.get('active_sessions', 0)}` | 4m 保活：`{'开启' if ka.get('enabled') else '待命'}` (空闲倒计时 `{ka.get('idle_remaining_min', 90.0)}m`)",
+        f"- **2. 什么卡**：`{g.get('actual_model') or g.get('requested_tier') or '未分配'}` (申请 `{g.get('requested_tier') or '—'}`) | 显存：`{vram_str}` | 硬件：`{hw_str}` | 套餐/余额：`{a.get('tier', 'UNKNOWN')} · {cu_str}`",
+        f"- **3. 运行状态**：`{r.get('status')}` | 阶段：`{r.get('current_stage') or '—'}` | 进度：`{r.get('progress_pct') if r.get('progress_pct') is not None else '—'}%` | 心跳：`{r.get('heartbeat_health')}`（`{r.get('heartbeat_age_s') if r.get('heartbeat_age_s') is not None else '—'}s` 前）| 异常计数：`{r.get('error_count', 0)}`",
+    ]
+    if r.get("current_task"):
+        lines.append(f"- **当前子任务**：`{r['current_task']}`")
+
+    if diags:
+        lines.extend(["", "### ⚠️ 自动交叉诊断 (Diagnostics)"])
+        for d in diags:
+            icon = "🔴" if d["severity"] == "critical" else ("🟡" if d["severity"] == "warning" else "🔵")
+            lines.append(f"- {icon} **[{d['id']}] {d['title']}** — {d['action']}")
+
+    lines.extend(["", "### 📈 实时曲线 (ASCII Sparklines)"])
+    hw_series = snap.get("hw_series") or []
+    for hk in ("gpu_util_pct", "power_tdp_pct", "mem_util_pct", "vram_alloc_pct", "temp_c"):
+        vals = [float(p[hk]) for p in hw_series if p.get(hk) is not None]
+        if vals:
+            meta = METRIC_CATALOG.get(hk, {})
+            u = meta.get("unit", "")
+            lines.append(
+                f"- `{hk}`: `{ascii_sparkline(vals)}` (min={min(vals):.1f}{u}, last={vals[-1]:.1f}{u}, max={max(vals):.1f}{u}, n={len(vals)})"
+            )
+
+    for mk, pts in (snap.get("metrics") or {}).items():
+        vals = [float(p["y"]) for p in pts if p.get("y") is not None]
+        if vals:
+            meta = get_metric_meta(mk)
+            u = meta.get("unit", "")
+            lines.append(
+                f"- `{mk}`: `{ascii_sparkline(vals)}` (min={min(vals):.4g}{u}, last={vals[-1]:.4g}{u}, max={max(vals):.4g}{u}, n={len(vals)})"
+            )
+
+    cu_pts = snap.get("cu_series") or []
+    if cu_pts:
+        cvals = [float(p["y"]) for p in cu_pts]
+        lines.append(f"- `cu_balance`: `{ascii_sparkline(cvals)}` ({cvals[0]:.2f} → {cvals[-1]:.2f} CU)")
+
+    lines.extend([
+        "",
+        f"> _Inspired by & compatible (`bridge.json`) with [cyscjl/agy-colab-panel]({UPSTREAM_ATTRIBUTION['upstream_url']})_",
+    ])
+    return "\n".join(lines)

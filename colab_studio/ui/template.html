@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>⚡ Colab Studio — GPU Orchestrator & Live Telemetry Observatory</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span>⚡ Colab Studio</span>
+        <span id="job-badge" class="brand-badge">initializing...</span>
+      </div>
+      <div class="toolbar">
+        <span id="refresh-label" style="font-size:11.5px;color:var(--fg-muted);margin-right:4px">4s 刷新</span>
+        <button id="btn-keepalive" onclick="StudioApp.toggleKeepAlive()">🟢 4m保活中</button>
+        <button class="warn" onclick="StudioApp.openModal('modal-sniper')">🎯 Sniper 抢卡/容错</button>
+        <button id="btn-layout" onclick="StudioApp.toggleCompact()">◫ 紧凑边栏态</button>
+        <button id="btn-pause" onclick="StudioApp.togglePause()">⏸ 暂停</button>
+        <button onclick="StudioApp.openModal('modal-about')">ℹ 致谢 &amp; 血统</button>
+      </div>
+    </header>
+
+    <!-- Scenario Profile Picker -->
+    <div class="profile-bar">
+      <div id="profile-chips" class="chips"></div>
+      <span class="hide-compact" style="font-size:11.5px;color:var(--fg-muted)">💡 悬停任意卡片、[?] 或曲线数据点可查看工程指标价值与排障建议</span>
+    </div>
+
+    <!-- Automated Cross-Metric Diagnostics Stack -->
+    <div id="alerts-box" class="alerts-stack"></div>
+
+    <!-- 4 Mandatory Colab Observability KPIs -->
+    <section id="kpi-grid" class="kpi-grid"></section>
+
+    <!-- Silicon Core Overlay Charts ("Fake-Busy vs Real Compute") -->
+    <section id="sec-hardware" class="section">
+      <div class="section-hdr">
+        <div class="section-title">🔬 显卡底层核心曲线（真假负载算力空洞 &amp; 访存/容量分离）</div>
+        <span id="hw-meta-pill" class="pill">—</span>
+      </div>
+      <div id="hw-grid" class="chart-grid-3"></div>
+    </section>
+
+    <!-- Dynamic Workload Curves (Training / Inference / RL) -->
+    <section class="section">
+      <div class="section-hdr">
+        <div class="section-title">📈 业务场景实时曲线（Training / Inference / RL）</div>
+        <span id="metric-count-pill" class="pill">—</span>
+      </div>
+      <div id="metric-chips" class="chips" style="margin-bottom:9px"></div>
+      <div id="workload-grid" class="chart-grid-3"></div>
+    </section>
+
+    <!-- Bottom Detail Tabs: Events / Live Logs / CU Cost Curve -->
+    <section class="section">
+      <div class="tabs-bar">
+        <button id="tab-events" class="primary" onclick="StudioApp.setBottomTab('events')">🗂 阶段与抢卡事件流</button>
+        <button id="tab-logs" onclick="StudioApp.setBottomTab('logs')">📜 实时终端日志搜索</button>
+        <button id="tab-cost" onclick="StudioApp.setBottomTab('cost')">💳 Colab CU 消耗曲线</button>
+      </div>
+
+      <div id="pane-events" class="card">
+        <table class="events-table">
+          <thead><tr><th style="width:185px">时间</th><th style="width:100px">类型</th><th>事件详情</th></tr></thead>
+          <tbody id="events-tbody"></tbody>
+        </table>
+      </div>
+
+      <div id="pane-logs" class="card" style="display:none">
+        <div style="margin-bottom:8px">
+          <input id="log-filter" type="text" placeholder="输入关键字过滤实时日志（如 loss, OOM, Stage, step）..."
+                 oninput="StudioApp.renderLogs()"
+                 style="width:100%;padding:6px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg-card);color:var(--fg)" />
+        </div>
+        <div id="log-box" class="log-box"></div>
+      </div>
+
+      <div id="pane-cost" class="card" style="display:none">
+        <div class="card-hdr">
+          <span class="title-hover" onmouseenter="StudioTip.showMetric(event,'cu_balance')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">Colab 计算单元余额变化曲线 (CU Balance) <span class="qmark">?</span></span>
+          <span class="pill">平滑斜率 = 实时每小时计费速率</span>
+        </div>
+        <canvas id="cv-cu-cost" class="chart-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Open-Source Lineage & Attribution Footer -->
+    <footer class="footer">
+      <div>
+        <strong>⚡ Colab Studio v1.0</strong> · Zero-Dependency GPU Orchestration, Keep-Alive &amp; Telemetry Diagnostics
+      </div>
+      <div>
+        Inspired by &amp; compatible (<code>bridge.json</code>) with
+        <a href="https://github.com/cyscjl/agy-colab-panel" target="_blank" rel="noopener noreferrer"><strong>cyscjl/agy-colab-panel</strong></a>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Modal 1: Sniper Auto-Queue & Multi-Tier Fallback Drawer -->
+  <div id="modal-sniper" class="modal-backdrop" onclick="if(event.target===this)StudioApp.closeModal('modal-sniper')">
+    <div class="modal">
+      <div class="section-hdr">
+        <div class="section-title">🎯 Sniper 自动排队抢卡 &amp; 跨档位容错配置</div>
+        <button onclick="StudioApp.closeModal('modal-sniper')">✕ 关闭</button>
+      </div>
+      <div style="font-size:12px;color:var(--fg-muted);margin-bottom:8px">
+        融合 <code>cyscjl/agy-colab-panel</code> Sniper 自动轮询与跨卡容错机制：支持按优先级依次尝试，遇 HTTP 429 自动指数退避，遇 OOM 自动剔除小显存卡升档。
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>候选算力优先级队列（逗号分隔）</label>
+          <input id="sn-tiers" type="text" value="H100,G4,A100,L4,T4" />
+        </div>
+        <div class="field">
+          <label>最低显存门槛 (Min VRAM GB)</label>
+          <select id="sn-vram">
+            <option value="0">不限 (0 GB+)</option>
+            <option value="16">16 GB+ (T4 / L4 / A100 / H100 / G4)</option>
+            <option value="24" selected>24 GB+ (L4 / A100 / H100 / G4)</option>
+            <option value="40">40 GB+ (A100 / H100 / G4)</option>
+            <option value="80">80 GB+ (H100 / G4)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>轮询间隔（秒，15–300s）</label>
+          <input id="sn-interval" type="number" value="45" min="15" max="300" />
+        </div>
+        <div class="field">
+          <label>CU 余额保护红线（低于此值自动停机）</label>
+          <input id="sn-mincu" type="number" value="50" min="0" step="10" />
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;font-size:12px">
+        <label><input id="sn-oom" type="checkbox" checked /> 遇到 OOM 自动丢弃小卡并升档 (<code>--drop-on-oom</code>)</label>
+        <label><input id="sn-dry" type="checkbox" /> Dry-Run 演练模式（不实际扣费建卡）</label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <button class="primary" onclick="StudioApp.submitSniper()">🚀 启动 Sniper 自动抢卡</button>
+        <button onclick="StudioApp.stopSniper(false)">⏹ 停止排队</button>
+        <button class="danger" onclick="StudioApp.stopSniper(true)">🧨 停止并安全释放当前会话</button>
+        <span id="sniper-state-pill" class="pill" style="margin-left:auto">状态: IDLE</span>
+      </div>
+      <div id="sniper-log-box" class="log-box" style="max-height:150px"></div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Upstream Attribution & Lineage -->
+  <div id="modal-about" class="modal-backdrop" onclick="if(event.target===this)StudioApp.closeModal('modal-about')">
+    <div class="modal">
+      <div class="section-hdr">
+        <div class="section-title">🙏 开源致谢与架构演进血统 (Upstream &amp; Lineage)</div>
+        <button onclick="StudioApp.closeModal('modal-about')">✕ 关闭</button>
+      </div>
+      <p style="margin:6px 0 10px">
+        <strong>Colab Studio</strong> 是一个完全零第三方依赖的开源 GPU / Google Colab 算力编排与深度遥测诊断平台（MIT License）。
+      </p>
+      <div class="card" style="margin-bottom:10px">
+        <div style="font-weight:700;color:var(--accent);margin-bottom:4px">
+          🌟 显式致谢与引用：cyscjl/agy-colab-panel
+        </div>
+        <div style="font-size:12px;color:var(--fg-muted)">
+          本项目在 Antigravity 侧边栏集成形态、Colab 套餐与 CU 余额透视、<strong>4 分钟双态无感保活（Idle 静默心跳 / Busy 安全探针）</strong>、<strong>Sniper 自动排队抢卡</strong>以及本地 <code>bridge.json</code> 状态桥协议上，明确致敬并兼容由 <strong>@cyscjl</strong> 开发的开源项目：
+          <div style="margin-top:6px">
+            🔗 <a href="https://github.com/cyscjl/agy-colab-panel" target="_blank" rel="noopener noreferrer">https://github.com/cyscjl/agy-colab-panel</a>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div style="font-weight:700;color:var(--green);margin-bottom:4px">
+          🚀 Colab Studio 新增通用能力层
+        </div>
+        <ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:var(--fg-muted)">
+          <li>跨显存档位容错 DAG 编排（<code>H100 → G4 → A100 → L4 → T4</code>）与 <code>--drop-on-oom</code> 遇显存墙自动升档；</li>
+          <li>零额外 CU 开销的 9 维 <code>nvidia-smi</code> 顺风车探针 + 5 大场景（33+ 标准指标）知识库；</li>
+          <li>“真忙 vs 假忙”算力空洞双线叠加图、多图时间轴同步十字准星与双层 Hover 工程排障提示卡；</li>
+          <li>零代码命令包装器（<code>colab-studio run -- ...</code>）与一键单文件零依赖脚本打包（<code>colab-studio bundle</code>）。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Dual-Layer Hover Diagnostic Card -->
+  <div id="hover-tip"></div>
+
+  <script>
+    /*__INLINE_BOOTSTRAP_DATA__*/
+  </script>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

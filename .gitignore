@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/*.whl
+dist/*.tar.gz
+.venv/
+venv/
+.colab_studio/
+.DS_Store
+*.log
+bridge.local.json

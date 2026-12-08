@@ -1,0 +1,1654 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>⚡ Colab Studio — GPU Orchestrator & Live Telemetry Observatory</title>
+  <style>:root {
+  --bg: var(--color-background-primary, #0b1120);
+  --bg-elev: var(--color-background-secondary, #111827);
+  --bg-card: var(--color-background-tertiary, #162033);
+  --fg: var(--color-text-primary, #f1f5f9);
+  --fg-muted: var(--color-text-secondary, #94a3b8);
+  --fg-dim: var(--color-text-tertiary, #64748b);
+  --border: var(--color-border-primary, #24324a);
+  --accent: #38bdf8;
+  --accent-2: #f97316;
+  --green: #22c55e;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --violet: #a78bfa;
+  --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme="light"] {
+  --bg: var(--color-background-primary, #f8fafc);
+  --bg-elev: var(--color-background-secondary, #ffffff);
+  --bg-card: var(--color-background-tertiary, #f1f5f9);
+  --fg: var(--color-text-primary, #0f172a);
+  --fg-muted: var(--color-text-secondary, #475569);
+  --fg-dim: var(--color-text-tertiary, #64748b);
+  --border: var(--color-border-primary, #cbd5e1);
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.shell {
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: 12px 16px 28px;
+}
+
+/* Top Header */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin-bottom: 10px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+.brand-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+button, .btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 0.15s, background 0.15s, transform 0.08s;
+}
+button:hover { border-color: var(--accent); }
+button:active { transform: translateY(1px); }
+button.primary {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent);
+}
+button.warn {
+  background: rgba(249, 115, 22, 0.15);
+  border-color: rgba(249, 115, 22, 0.45);
+  color: #fb923c;
+}
+button.danger {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.42);
+  color: #f87171;
+}
+
+/* Profile Bar */
+.profile-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  user-select: none;
+  cursor: pointer;
+  font-size: 11.5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg-muted);
+  transition: all 0.14s;
+}
+.chip:hover { border-color: var(--accent); color: var(--fg); }
+.chip.on {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Diagnostic Alerts */
+.alerts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.alert-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.alert-card.critical {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.09);
+}
+.alert-card.warning {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.08);
+}
+.alert-card.info {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.07);
+}
+.alert-title { font-weight: 600; font-size: 12.5px; }
+.alert-detail { color: var(--fg-muted); font-size: 11.5px; margin-top: 2px; }
+.alert-action { color: var(--fg); font-size: 11.5px; margin-top: 3px; }
+
+/* 4 Mandatory KPI Grid */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 13px;
+  position: relative;
+}
+.card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+.title-hover {
+  cursor: help;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.qmark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  font-size: 10px;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--fg-muted);
+}
+.pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  white-space: nowrap;
+}
+.kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 3px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.g { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.y { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+.dot.r { background: var(--red); box-shadow: 0 0 8px var(--red); }
+.dot.b { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.dot.n { background: var(--fg-dim); }
+
+.prog-track {
+  height: 6px;
+  background: var(--bg-card);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 7px;
+}
+.prog-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--green));
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+/* Section Headers & Chart Grids */
+.section {
+  margin-bottom: 14px;
+}
+.section-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.section-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chart-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.chart-canvas {
+  width: 100%;
+  height: 190px;
+  display: block;
+  cursor: crosshair;
+}
+.legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-bottom: 4px;
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.swatch {
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+/* Compact Aux-Pane Mode (auto on narrow viewports OR manual toggle) */
+body.compact-mode .shell { padding: 8px 10px 20px; }
+body.compact-mode .kpi-grid { grid-template-columns: 1fr; gap: 8px; }
+body.compact-mode .chart-grid-3 { grid-template-columns: 1fr; gap: 8px; }
+body.compact-mode .chart-canvas { height: 145px; }
+body.compact-mode .hide-compact { display: none !important; }
+
+@media (max-width: 980px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .kpi-grid { grid-template-columns: 1fr; }
+  .chart-grid-3 { grid-template-columns: 1fr; }
+  .chart-canvas { height: 148px; }
+  .hide-compact { display: none !important; }
+}
+
+/* Bottom Tabs (Pipeline / Logs / CU Cost) */
+.tabs-bar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.log-box {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: #070b14;
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.events-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.events-table th, .events-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Modals / Drawers (Sniper & Upstream Attribution) */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.72);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 900;
+  padding: 14px;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  max-width: 660px;
+  width: 100%;
+  max-height: 88vh;
+  overflow-y: auto;
+  padding: 16px 18px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.field label {
+  display: block;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  margin-bottom: 4px;
+}
+.field input, .field select {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+/* Dual-Layer Floating Hover Diagnostic Tooltip */
+#hover-tip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1200;
+  display: none;
+  max-width: 390px;
+  background: rgba(11, 17, 32, 0.97);
+  color: #f1f5f9;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  border-radius: 11px;
+  padding: 10px 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+#hover-tip .ht-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #38bdf8;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  padding-bottom: 5px;
+  margin-bottom: 6px;
+}
+#hover-tip .ht-val {
+  font-family: var(--mono);
+  color: #22c55e;
+  font-weight: 700;
+}
+#hover-tip .ht-row { margin-top: 5px; }
+#hover-tip .ht-tag {
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+/* Footer Attribution */
+.footer {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+</style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span>⚡ Colab Studio</span>
+        <span id="job-badge" class="brand-badge">initializing...</span>
+      </div>
+      <div class="toolbar">
+        <span id="refresh-label" style="font-size:11.5px;color:var(--fg-muted);margin-right:4px">4s 刷新</span>
+        <button id="btn-keepalive" onclick="StudioApp.toggleKeepAlive()">🟢 4m保活中</button>
+        <button class="warn" onclick="StudioApp.openModal('modal-sniper')">🎯 Sniper 抢卡/容错</button>
+        <button id="btn-layout" onclick="StudioApp.toggleCompact()">◫ 紧凑边栏态</button>
+        <button id="btn-pause" onclick="StudioApp.togglePause()">⏸ 暂停</button>
+        <button onclick="StudioApp.openModal('modal-about')">ℹ 致谢 &amp; 血统</button>
+      </div>
+    </header>
+
+    <!-- Scenario Profile Picker -->
+    <div class="profile-bar">
+      <div id="profile-chips" class="chips"></div>
+      <span class="hide-compact" style="font-size:11.5px;color:var(--fg-muted)">💡 悬停任意卡片、[?] 或曲线数据点可查看工程指标价值与排障建议</span>
+    </div>
+
+    <!-- Automated Cross-Metric Diagnostics Stack -->
+    <div id="alerts-box" class="alerts-stack"></div>
+
+    <!-- 4 Mandatory Colab Observability KPIs -->
+    <section id="kpi-grid" class="kpi-grid"></section>
+
+    <!-- Silicon Core Overlay Charts ("Fake-Busy vs Real Compute") -->
+    <section id="sec-hardware" class="section">
+      <div class="section-hdr">
+        <div class="section-title">🔬 显卡底层核心曲线（真假负载算力空洞 &amp; 访存/容量分离）</div>
+        <span id="hw-meta-pill" class="pill">—</span>
+      </div>
+      <div id="hw-grid" class="chart-grid-3"></div>
+    </section>
+
+    <!-- Dynamic Workload Curves (Training / Inference / RL) -->
+    <section class="section">
+      <div class="section-hdr">
+        <div class="section-title">📈 业务场景实时曲线（Training / Inference / RL）</div>
+        <span id="metric-count-pill" class="pill">—</span>
+      </div>
+      <div id="metric-chips" class="chips" style="margin-bottom:9px"></div>
+      <div id="workload-grid" class="chart-grid-3"></div>
+    </section>
+
+    <!-- Bottom Detail Tabs: Events / Live Logs / CU Cost Curve -->
+    <section class="section">
+      <div class="tabs-bar">
+        <button id="tab-events" class="primary" onclick="StudioApp.setBottomTab('events')">🗂 阶段与抢卡事件流</button>
+        <button id="tab-logs" onclick="StudioApp.setBottomTab('logs')">📜 实时终端日志搜索</button>
+        <button id="tab-cost" onclick="StudioApp.setBottomTab('cost')">💳 Colab CU 消耗曲线</button>
+      </div>
+
+      <div id="pane-events" class="card">
+        <table class="events-table">
+          <thead><tr><th style="width:185px">时间</th><th style="width:100px">类型</th><th>事件详情</th></tr></thead>
+          <tbody id="events-tbody"></tbody>
+        </table>
+      </div>
+
+      <div id="pane-logs" class="card" style="display:none">
+        <div style="margin-bottom:8px">
+          <input id="log-filter" type="text" placeholder="输入关键字过滤实时日志（如 loss, OOM, Stage, step）..."
+                 oninput="StudioApp.renderLogs()"
+                 style="width:100%;padding:6px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg-card);color:var(--fg)" />
+        </div>
+        <div id="log-box" class="log-box"></div>
+      </div>
+
+      <div id="pane-cost" class="card" style="display:none">
+        <div class="card-hdr">
+          <span class="title-hover" onmouseenter="StudioTip.showMetric(event,'cu_balance')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">Colab 计算单元余额变化曲线 (CU Balance) <span class="qmark">?</span></span>
+          <span class="pill">平滑斜率 = 实时每小时计费速率</span>
+        </div>
+        <canvas id="cv-cu-cost" class="chart-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Open-Source Lineage & Attribution Footer -->
+    <footer class="footer">
+      <div>
+        <strong>⚡ Colab Studio v1.0</strong> · Zero-Dependency GPU Orchestration, Keep-Alive &amp; Telemetry Diagnostics
+      </div>
+      <div>
+        Inspired by &amp; compatible (<code>bridge.json</code>) with
+        <a href="https://github.com/cyscjl/agy-colab-panel" target="_blank" rel="noopener noreferrer"><strong>cyscjl/agy-colab-panel</strong></a>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Modal 1: Sniper Auto-Queue & Multi-Tier Fallback Drawer -->
+  <div id="modal-sniper" class="modal-backdrop" onclick="if(event.target===this)StudioApp.closeModal('modal-sniper')">
+    <div class="modal">
+      <div class="section-hdr">
+        <div class="section-title">🎯 Sniper 自动排队抢卡 &amp; 跨档位容错配置</div>
+        <button onclick="StudioApp.closeModal('modal-sniper')">✕ 关闭</button>
+      </div>
+      <div style="font-size:12px;color:var(--fg-muted);margin-bottom:8px">
+        融合 <code>cyscjl/agy-colab-panel</code> Sniper 自动轮询与跨卡容错机制：支持按优先级依次尝试，遇 HTTP 429 自动指数退避，遇 OOM 自动剔除小显存卡升档。
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>候选算力优先级队列（逗号分隔）</label>
+          <input id="sn-tiers" type="text" value="H100,G4,A100,L4,T4" />
+        </div>
+        <div class="field">
+          <label>最低显存门槛 (Min VRAM GB)</label>
+          <select id="sn-vram">
+            <option value="0">不限 (0 GB+)</option>
+            <option value="16">16 GB+ (T4 / L4 / A100 / H100 / G4)</option>
+            <option value="24" selected>24 GB+ (L4 / A100 / H100 / G4)</option>
+            <option value="40">40 GB+ (A100 / H100 / G4)</option>
+            <option value="80">80 GB+ (H100 / G4)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>轮询间隔（秒，15–300s）</label>
+          <input id="sn-interval" type="number" value="45" min="15" max="300" />
+        </div>
+        <div class="field">
+          <label>CU 余额保护红线（低于此值自动停机）</label>
+          <input id="sn-mincu" type="number" value="50" min="0" step="10" />
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;font-size:12px">
+        <label><input id="sn-oom" type="checkbox" checked /> 遇到 OOM 自动丢弃小卡并升档 (<code>--drop-on-oom</code>)</label>
+        <label><input id="sn-dry" type="checkbox" /> Dry-Run 演练模式（不实际扣费建卡）</label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <button class="primary" onclick="StudioApp.submitSniper()">🚀 启动 Sniper 自动抢卡</button>
+        <button onclick="StudioApp.stopSniper(false)">⏹ 停止排队</button>
+        <button class="danger" onclick="StudioApp.stopSniper(true)">🧨 停止并安全释放当前会话</button>
+        <span id="sniper-state-pill" class="pill" style="margin-left:auto">状态: IDLE</span>
+      </div>
+      <div id="sniper-log-box" class="log-box" style="max-height:150px"></div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Upstream Attribution & Lineage -->
+  <div id="modal-about" class="modal-backdrop" onclick="if(event.target===this)StudioApp.closeModal('modal-about')">
+    <div class="modal">
+      <div class="section-hdr">
+        <div class="section-title">🙏 开源致谢与架构演进血统 (Upstream &amp; Lineage)</div>
+        <button onclick="StudioApp.closeModal('modal-about')">✕ 关闭</button>
+      </div>
+      <p style="margin:6px 0 10px">
+        <strong>Colab Studio</strong> 是一个完全零第三方依赖的开源 GPU / Google Colab 算力编排与深度遥测诊断平台（MIT License）。
+      </p>
+      <div class="card" style="margin-bottom:10px">
+        <div style="font-weight:700;color:var(--accent);margin-bottom:4px">
+          🌟 显式致谢与引用：cyscjl/agy-colab-panel
+        </div>
+        <div style="font-size:12px;color:var(--fg-muted)">
+          本项目在 Antigravity 侧边栏集成形态、Colab 套餐与 CU 余额透视、<strong>4 分钟双态无感保活（Idle 静默心跳 / Busy 安全探针）</strong>、<strong>Sniper 自动排队抢卡</strong>以及本地 <code>bridge.json</code> 状态桥协议上，明确致敬并兼容由 <strong>@cyscjl</strong> 开发的开源项目：
+          <div style="margin-top:6px">
+            🔗 <a href="https://github.com/cyscjl/agy-colab-panel" target="_blank" rel="noopener noreferrer">https://github.com/cyscjl/agy-colab-panel</a>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div style="font-weight:700;color:var(--green);margin-bottom:4px">
+          🚀 Colab Studio 新增通用能力层
+        </div>
+        <ul style="margin:4px 0 0 18px;padding:0;font-size:12px;color:var(--fg-muted)">
+          <li>跨显存档位容错 DAG 编排（<code>H100 → G4 → A100 → L4 → T4</code>）与 <code>--drop-on-oom</code> 遇显存墙自动升档；</li>
+          <li>零额外 CU 开销的 9 维 <code>nvidia-smi</code> 顺风车探针 + 5 大场景（33+ 标准指标）知识库；</li>
+          <li>“真忙 vs 假忙”算力空洞双线叠加图、多图时间轴同步十字准星与双层 Hover 工程排障提示卡；</li>
+          <li>零代码命令包装器（<code>colab-studio run -- ...</code>）与一键单文件零依赖脚本打包（<code>colab-studio bundle</code>）。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Dual-Layer Hover Diagnostic Card -->
+  <div id="hover-tip"></div>
+
+  <script>
+    window.STUDIO_LIVE_HTTP = false;
+window.STUDIO_REFRESH_S = 4;
+window.STUDIO_CATALOG = {"profiles": {"colab": {"label": "Colab 调度与保活", "label_en": "Colab Lifecycle & Cost", "description": "监控是否有卡、Sniper 排队轮次、4 分钟双态保活倒计时、活跃会话与 CU 余额消耗曲线（兼容 agy-colab-panel bridge.json）", "metrics": ["cu_balance", "cu_burn_rate"]}, "hardware": {"label": "显卡底层核心状态", "label_en": "GPU Silicon Core", "description": "区分“看起来忙”与“真在算数”的核心基线：GPU 利用率 vs 功耗 TDP% 算力空洞叠加、显存访问带宽 vs 显存分配容量、温度/频率/降频码与 ECC DBE", "metrics": ["gpu_util_pct", "power_tdp_pct", "power_w", "mem_util_pct", "vram_alloc_pct", "vram_used_gb", "temp_c", "sm_clock_mhz", "ecc_dbe"]}, "training": {"label": "模型训练 (Training)", "label_en": "Model Training", "description": "面向预训练 / SFT / 微调：追踪 Loss 收敛、Grad Norm 梯度稳定性、学习率、单步耗时、Token 吞吐与 MFU 有效算力压榨率", "metrics": ["loss", "val_loss", "grad_norm", "lr", "step_time_ms", "tokens_per_sec", "samples_per_sec", "mfu_pct", "acc"]}, "inference": {"label": "推理服务 / VLA 控制 (Inference)", "label_en": "Serving & VLA Control", "description": "面向 LLM / vLLM / 多模态与具身控制：追踪首字延迟 TTFT、解码步延迟 TPOT、P99 尾延迟、KV Cache 水位、QPS 与控制观测滞后", "metrics": ["ttft_ms", "tpot_ms", "gpu_ms", "e2e_ms", "p99_ms", "kv_cache_pct", "queue_size", "qps", "obs_age_ms", "stalls"]}, "rl": {"label": "强化学习 / RLHF / 具身仿真 (RL)", "label_en": "Reinforcement Learning", "description": "防止 GPU 100% 满载却在坍缩策略上无效空转：联看 Episode Reward、Approx KL、Clip Fraction、策略熵 Entropy 与采样/训练气泡占比", "metrics": ["episode_reward", "approx_kl", "clip_fraction", "entropy", "policy_loss", "value_loss", "rollout_time_s", "train_time_s", "buffer_fill_pct", "utd_ratio", "num_envs"]}}, "accelerators": {"T4": {"kind": "GPU", "label": "NVIDIA Tesla T4", "vram_gb": 16.0, "tdp_w": 70.0, "tier_rank": 1}, "L4": {"kind": "GPU", "label": "NVIDIA L4", "vram_gb": 24.0, "tdp_w": 72.0, "tier_rank": 2}, "A100": {"kind": "GPU", "label": "NVIDIA A100-SXM4-40GB", "vram_gb": 40.0, "tdp_w": 400.0, "tier_rank": 3}, "H100": {"kind": "GPU", "label": "NVIDIA H100 80GB HBM3", "vram_gb": 80.0, "tdp_w": 700.0, "tier_rank": 4}, "G4": {"kind": "GPU", "label": "NVIDIA RTX PRO 6000 Blackwell (G4)", "vram_gb": 96.0, "tdp_w": 600.0, "tier_rank": 5}, "V5E1": {"kind": "TPU", "label": "Google TPU v5e-1", "vram_gb": 16.0, "tdp_w": 120.0, "tier_rank": 1}, "V6E1": {"kind": "TPU", "label": "Google TPU v6e-1", "vram_gb": 32.0, "tdp_w": 180.0, "tier_rank": 2}, "CPU": {"kind": "CPU", "label": "CPU Runtime (No Accelerator)", "vram_gb": 0.0, "tdp_w": 0.0, "tier_rank": 0}}, "metrics": {"cu_balance": {"title": "Colab 计算单元余额 (CU Balance)", "profile": "colab", "unit": "CU", "source": "colab", "value": "实时追踪 Google Colab 剩余计算单元（Compute Units），配合耗速斜率估算剩余可跑时长，防止无人值守长实验耗尽配额。", "healthy": "按当前卡型费率线性平缓下降；无活跃任务时应完全水平（0.00 CU/hr）。", "anomaly": "任务已结束但余额仍在下降 = 存在未释放的僵尸 Session（立即点击安全释放或检查 `finally: colab stop`）。"}, "cu_burn_rate": {"title": "算力消耗速率 (Burn Rate)", "profile": "colab", "unit": "CU/hr", "source": "colab", "value": "每小时消耗的 Colab 计算单元数，直接反映当前持有实例的计费速率与多会话并发开销。", "healthy": "单实例稳定值（T4 ~1.9 / L4 ~4.8 / A100 ~11–15 / H100 更高，视区域动态浮动）；空闲无卡时为 0。", "anomaly": "明显高于单卡预期费率 = 同时开启了多个 Colab 会话重复计费。"}, "gpu_util_pct": {"title": "GPU 核心利用率 (GPU Util %)", "profile": "hardware", "unit": "%", "source": "hw", "value": "采样周期内至少有 1 个 CUDA Kernel 在执行的时间占比。注意：单独看极易误判！哪怕只有 1 个线程块在空等显存，该值也能显示 95%+，必须与 Power / TDP % 叠加交叉验证。", "healthy": "训练稳态长期平直保持 90%+，且同步伴随高功耗（>70% TDP）。", "anomaly": "高利用率(>85%) + 低功耗(<55% TDP) = 典型“假忙”算力空洞（DataLoader 卡顿、未融合碎算子或 NCCL 阻塞）；周期跌零锯齿 = Epoch 验证/保存 Checkpoint 阻塞。"}, "power_tdp_pct": {"title": "功耗 TDP 压榨率 (Power / TDP %)", "profile": "hardware", "unit": "%", "source": "hw", "value": "检验显卡“真在算数”的黄金标尺！将不同卡型（L4 72W / A100 400W / H100 700W）归一化到 TDP 百分比，与 GPU Util % 之间的夹角阴影就是被浪费的“算力空洞（Compute Bubble）”。", "healthy": "矩阵密集型训练稳定在 70%–95% TDP，紧贴 GPU Util % 曲线。", "anomaly": "长期低于 55% TDP 而 GPU Util 很高 = Tensor Core 处于饥饿态，优先增大 Batch Size、开启算子融合（torch.compile / FlashAttn）或排查通信等待。"}, "power_w": {"title": "板级实时功耗 (Board Power)", "profile": "hardware", "unit": "W", "source": "hw", "value": "显卡瞬时物理功耗（瓦特），反映SM与Tensor Core真实翻转率，也可用于积分计算单次推理焦耳能耗（J/query）。", "healthy": "训练平稳高台；强化学习（RL）呈现规律双阶梯（Rollout 采样中等功耗 → Policy Update 高功耗）。", "anomaly": "周期性跌回待机功耗（如 A100 ~55W / L4 ~25W）说明流水线存在严重 CPU 或 I/O 气泡。"}, "mem_util_pct": {"title": "显存访问带宽利用率 (Mem Access BW %)", "profile": "hardware", "unit": "%", "source": "hw", "value": "显存控制器读写 HBM/GDDR 的时间繁忙度（完全区别于显存容量占用 VRAM %！），是直接区分 Compute-Bound 与 Memory-Bound 的硬件探针。", "healthy": "随高算力负载适度忙碌，未长期单独压顶锁死计算单元。", "anomaly": "长期 ≥80% 且 Power/TDP 偏低 = 典型 Memory-Bound（如 batch=1 LLM 自回归解码或大量逐元素碎算子；应增大 Batch、启用 torch.compile 或权重量化）。"}, "vram_alloc_pct": {"title": "显存容量分配率 (VRAM Allocated %)", "profile": "hardware", "unit": "%", "source": "hw", "value": "已分配显存占物理总显存百分比，决定 micro-batch 上限、KV Cache 容量与 OOM 风险边界。", "healthy": "模型加载及首个前向/反向传播后阶梯升至 75%–88%，随后保持严格水平直线。", "anomaly": "随 Step 缓慢单调爬升 = 显存泄漏（常见：把未 `.detach()` 的 loss/tensor 存入 Python list）；<45% 且算力未满 = 显存大量闲置，建议翻倍 Batch Size；>96% = 濒临 OOM（可启用 --drop-on-oom 自动升档大卡）。"}, "vram_used_gb": {"title": "已用显存容量 (VRAM Used)", "profile": "hardware", "unit": "GB", "source": "hw", "value": "当前已占用的绝对显存吉字节数（GB），用于核对权重 + 优化器状态 + 激活值是否匹配理论账本。", "healthy": "预热后保持水平稳态。", "anomaly": "持续增长提示缓存未清理或张量图泄漏；触顶报错触发 OOM_VRAM_WALL。"}, "temp_c": {"title": "GPU 核心温度 (Core Temp)", "profile": "hardware", "unit": "°C", "source": "hw", "value": "监控芯片热稳态。一旦触及温控墙（通常 82°C–85°C）会触发硬件强制降频，使延迟基准测试失真或训练吞吐骤降 15%–25%。", "healthy": "长时间满载稳定在 45°C–78°C。", "anomaly": "≥82°C 并伴随 SM 频率断崖下跌，需标记热降频区间或更换散热良好的实例节点。"}, "sm_clock_mhz": {"title": "SM 核心频率 (SM Clock)", "profile": "hardware", "unit": "MHz", "source": "hw", "value": "流多处理器实时运行频率，直接反映 Boost 状态及是否遭遇温控/功耗封顶降频（Throttling）。", "healthy": "负载期间锁定在标称 Boost 频率（如 A100 ~1410 MHz）。", "anomaly": "高负载下频率突然掉档 = 触发 SW Power Cap 或 HW Thermal Slowdown。"}, "ecc_dbe": {"title": "不可纠正显存错误 (ECC Uncorrected DBE)", "profile": "hardware", "unit": "cnt", "source": "hw", "value": "HBM 显存双比特硬件翻转计数。云端显卡偶发硬件老化损坏，DBE > 0 会导致张量静默损坏或莫名其妙的 Loss NaN / CUDA Illegal Memory Access。", "healthy": "严格等于 0。", "anomaly": "一旦 > 0 属于致命坏卡告警！不要浪费时间调学习率，立即销毁当前 Session 重新换卡。"}, "loss": {"title": "训练损失 (Training Loss)", "profile": "training", "unit": "", "source": "app", "value": "优化目标函数主曲线，衡量模型在训练集上的拟合收敛轨迹。", "healthy": "前期快速下降，中后期带合理小幅批次抖动平滑收敛。", "anomaly": "突变为 NaN/Inf 或尖刺暴涨 = 学习率过高、混合精度 FP16 溢出（建议切 BF16）、脏数据样本或 ECC 坏卡；长期水平不降 = 学习率过小/冻结层错误/梯度断流。"}, "val_loss": {"title": "验证集损失 (Validation Loss)", "profile": "training", "unit": "", "source": "app", "value": "衡量泛化能力与过拟合拐点的核心标尺，指导 Early Stopping 与 Checkpoint 选优。", "healthy": "随 Training Loss 同步下降后趋于平缓。", "anomaly": "Train Loss 持续下降而 Val Loss 掉头向上 = 典型过拟合（增加数据多样性、Weight Decay 或提前停训）。"}, "grad_norm": {"title": "全局梯度范数 (Grad Norm)", "profile": "training", "unit": "", "source": "app", "value": "反向传播参数梯度的 L2 范数，比 Loss 更早暴露数值不稳定、梯度爆炸或梯度消失。", "healthy": "稳定在有限窄带区间（如 0.3–3.0），偶发小尖刺被 grad_clip 稳住。", "anomaly": "连续尖刺超中位数 10 倍以上 = 即将引发权重崩溃，需调小 LR、收紧 max_grad_norm 或排查异常长序列/脏样本。"}, "lr": {"title": "学习率调度 (Learning Rate)", "profile": "training", "unit": "", "source": "app", "value": "校验 Warmup 与 Cosine / WSD 衰减调度器是否与总步数（total_steps）严格对齐。", "healthy": "符合预设的线性 Warmup -> 平滑衰减曲线。", "anomaly": "过早衰减至 0（total_steps 配小了）或未经过 Warmup 直接全速冲高引发初期梯度爆炸。"}, "step_time_ms": {"title": "单步迭代耗时 (Step Time)", "profile": "training", "unit": "ms", "source": "app", "value": "完成一次 Forward + Backward + Optimizer Step 的端到端墙钟耗时，直接决定总训练时长。", "healthy": "编译预热后呈极窄水平直线（低变异系数 CV < 3%）。", "anomaly": "周期性巨型长尾尖刺 = DataLoader worker 饥饿、同步保存 Checkpoint、GC 停顿或云盘 I/O 抖动。"}, "tokens_per_sec": {"title": "训练吞吐量 (Tokens / sec)", "profile": "training", "unit": "tok/s", "source": "app", "value": "每秒有效处理的 Token 数，衡量系统级吞吐效率与多卡扩展性。", "healthy": "贴近该卡型与模型规模的理论吞吐水位并保持平稳。", "anomaly": "阶梯式下滑通常伴随动态序列变长、KV/显存碎片重分配或 GPU 热降频。"}, "samples_per_sec": {"title": "样本吞吐量 (Samples / sec)", "profile": "training", "unit": "it/s", "source": "app", "value": "视觉/多模态/常规监督学习每秒处理的样本数，用于快速定位数据预处理瓶颈。", "healthy": "平稳高水平直线。", "anomaly": "波动剧烈且 GPU 功耗偏低 = CPU 图像解码/数据增强成为瓶颈（调大 num_workers / pin_memory / DALI）。"}, "mfu_pct": {"title": "模型算力利用率 (MFU %)", "profile": "training", "unit": "%", "source": "app", "value": "模型实际有效 FLOPs 占显卡峰值 Tensor Core BF16/FP16 算力的比例，是衡量底层工程压榨水平的终极指标。", "healthy": "LLM / Transformer 训练在 35%–55%+ 属优秀水平。", "anomaly": "<20% 说明存在严重访存开销、小矩阵碎算子或流水线/通信气泡。"}, "acc": {"title": "准确率 / 评估得分 (Accuracy)", "profile": "training", "unit": "%", "source": "app", "value": "下游任务直观业务精度或成功率。", "healthy": "随训练稳步爬升至收敛平台。", "anomaly": "Loss 下降但 Accuracy 不升反降 = 标签对齐错误、评估解码参数不一致或类别极度失衡。"}, "ttft_ms": {"title": "首 Token 延迟 (TTFT)", "profile": "inference", "unit": "ms", "source": "app", "value": "请求到达至吐出首个 Token 的耗时，主要由视觉编码 + Prompt Prefill（Compute-Bound）与排队等待决定。", "healthy": "在线交互常要求 <200–500 ms，随输入长度近似线性变化。", "anomaly": "TTFT 飙升且 Queue Size 增长 = Prefill 算力饱和或 Chunked Prefill 块过大阻塞调度。"}, "tpot_ms": {"title": "单步解码延迟 (TPOT / ITL)", "profile": "inference", "unit": "ms", "source": "app", "value": "自回归阶段每生成一个输出 Token 的平均耗时（典型 Memory-Bandwidth Bound），直接受显存带宽与权重量化体积支配。", "healthy": "平稳低于实时流式阈值（如 <30–50 ms/tok）。", "anomaly": "量化（如 bitsandbytes NF4/INT8）在大 Batch 或慢反量化核下反而比 BF16 更慢时，TPOT 会异常抬升。"}, "gpu_ms": {"title": "纯设备推理耗时 (GPU Kernel Latency)", "profile": "inference", "unit": "ms", "source": "app", "value": "CUDA Event 精确计量的设备端纯推理延迟，剥离主机 Python 调度与网络开销。", "healthy": "低方差水平线。", "anomaly": "与 E2E 延迟差距过大 = CPU 前后处理、Host-Device 同步拷贝或 GIL 锁竞争严重。"}, "e2e_ms": {"title": "端到端单次耗时 (E2E Latency)", "profile": "inference", "unit": "ms", "source": "app", "value": "从输入观测到拿到完整输出动作/响应的总墙钟时间，直接决定具身机器人最大闭环控制带宽 f_max。", "healthy": "满足目标控制周期预算且无长尾尖刺。", "anomaly": "偶发尖刺会引发机器人控制卡顿（Stalls）或在线 SLA 违约。"}, "p99_ms": {"title": "P99 尾延迟 (P99 Tail Latency)", "profile": "inference", "unit": "ms", "source": "app", "value": "最慢 1% 请求的延迟边界。在实时物理控制与生产服务中，安全稳定边界由 P99 而非平均延迟决定！", "healthy": "紧贴 P50（P99 / P50 < 1.25），无热降频抬升。", "anomaly": "运行 10–20 分钟后 P99 逐渐上翘 = 显卡散热触墙发生热降频，或 Python GC / 显存碎片重分配。"}, "kv_cache_pct": {"title": "KV Cache 显存池水位 (KV Cache %)", "profile": "inference", "unit": "%", "source": "app", "value": "推理引擎（vLLM / SGLang / TensorRT-LLM）分页 KV 缓存池占用比例，决定最大并发上下文容量。", "healthy": "流量高峰下保持 <85%–90%，无频繁 Eviction。", "anomaly": "逼近 95%–100% 会触发请求抢占重算（Preemption / Swap），导致 TTFT 与 P99 尾延迟断崖恶化。"}, "queue_size": {"title": "等待队列深度 (Pending Queue)", "profile": "inference", "unit": "reqs", "source": "app", "value": "正在排队等待进入推理 Batch 的请求数，直观指示到达流量是否超过引擎最大服务稳态吞吐。", "healthy": "围绕 0 或小常数波动，能快速排空。", "anomaly": "单调线性积压 = 服务已过载（需扩容副本、开 FP8/INT4 量化或收紧 max_tokens）。"}, "qps": {"title": "每秒完成请求数 (Throughput QPS)", "profile": "inference", "unit": "req/s", "source": "app", "value": "单位时间完成的推理请求或控制步频率（Hz）。", "healthy": "与流量匹配并在高并发下达到硬件吞吐平台。", "anomaly": "并发上升但 QPS 反而下跌 = KV Cache 抢占抖动或 Batch 过大突破延迟膝点。"}, "obs_age_ms": {"title": "具身控制观测滞后 (Observation Age)", "profile": "inference", "unit": "ms", "source": "app", "value": "执行器真正下发动作时，所依据的相机/本体观测已经“过期”了多少毫秒，是物理闭环稳定性的直接杀手。", "healthy": "严格控制在动作块（Action Chunk）稳定容忍窗口以内。", "anomaly": "观测滞后突破闭环相位裕度会导致机械臂抓取偏离、震荡与任务成功率断崖下跌。"}, "stalls": {"title": "实时控制断流/卡顿次数 (Control Stalls)", "profile": "inference", "unit": "cnt", "source": "app", "value": "动作缓冲区耗尽、被迫等待慢推理完成的控制周期卡顿计数。", "healthy": "0 或极低。", "anomaly": "快速增长说明推理尾延迟高于动作块消耗周期，需启用异步 RTC（Real-Time Chunking）或换更快卡型/量化配置。"}, "episode_reward": {"title": "回合平均奖励 (Episode Reward Mean)", "profile": "rl", "unit": "", "source": "app", "value": "强化学习策略真实任务表现的主北极星指标（区别于在 RL 中不具单调性的 Policy Loss！）。", "healthy": "探索期震荡后稳步攀升并稳定在高位平台。", "anomaly": "突然断崖暴跌且无法恢复 = 策略更新步长过大引发灾难性遗忘/坍缩，立即联看 Approx KL 与 Entropy。"}, "approx_kl": {"title": "近似 KL 散度 (Approx KL Divergence)", "profile": "rl", "unit": "", "source": "app", "value": "衡量新旧策略分布单轮更新的偏移幅度，是 PPO / GRPO / RLHF 防止策略一步迈崩的核心安全阀。", "healthy": "温和受控在 0.005–0.03 区间（常配 target_kl 提前停更保护）。", "anomaly": "飙升 >0.05–0.1 = 旧样本被过度复用或 LR 过大，策略即将崩溃；即使此时 GPU 功耗 100% 满载也是在毁模型！"}, "clip_fraction": {"title": "PPO 裁剪触发比例 (Clip Fraction)", "profile": "rl", "unit": "", "source": "app", "value": "重要性采样比率超出 [1-ε, 1+ε] 被截断的样本比例，反映策略更新激进程度。", "healthy": "维持在 0.05–0.25 之间。", "anomaly": "长期 >0.35 说明更新步幅过猛（调小 LR 或减少 update epochs）；长期 ≈0 说明步幅过小学习停滞。"}, "entropy": {"title": "策略熵 (Policy Entropy)", "profile": "rl", "unit": "", "source": "app", "value": "衡量动作分布的探索多样性。在监控 GPU 满载的同时必须盯紧策略熵，防止显卡在已坍缩的确定性次优策略上“空耗算力”。", "healthy": "随训练推进从高位缓慢平滑收敛，保留适度残余探索度。", "anomaly": "前期断崖式跌近 0（或负对数下界）而 Reward 未达标 = 过早收敛陷入局部死胡同，需增大 ent_coef 熵正则系数。"}, "policy_loss": {"title": "策略损失 (Policy / Actor Loss)", "profile": "rl", "unit": "", "source": "app", "value": "每个信任域内的局部代理优化目标（注：RL 中因数据分布随策略动态变化，Policy Loss 上下震荡属正常现象）。", "healthy": "有界小幅波动，无数值发散。", "anomaly": "出现 NaN 或数量级爆炸需检查优势函数归一化与 log_prob 数值下溢。"}, "value_loss": {"title": "价值函数损失 (Value / Critic Loss)", "profile": "rl", "unit": "", "source": "app", "value": "Critic 对状态回报估计的误差，决定优势函数（GAE）方差大小与 Actor 梯度质量。", "healthy": "初期随奖励尺度适应后逐步下降企稳（Explained Variance 趋近 0.7–0.95）。", "anomaly": "暴涨发散会向 Actor 注入纯噪声梯度，需开启 Value Clipping 或归一化 Reward/Return。"}, "rollout_time_s": {"title": "环境交互采样耗时 (Rollout Time)", "profile": "rl", "unit": "s", "source": "app", "value": "每轮收集环境轨迹（或 LLM RLHF 生成回答）花费的时间，是 RL 最常见的算力低谷（算力气泡）来源。", "healthy": "与 Train Time 平衡合理，未占满整个迭代周期。", "anomaly": "占单轮总耗时 >70% 且采样期 GPU 功耗极低 = 吞吐被环境仿真/生成推理锁死（增加并行环境 num_envs，或引入 vLLM 异步推理加速采样）。"}, "train_time_s": {"title": "梯度更新阶段耗时 (Gradient Update Time)", "profile": "rl", "unit": "s", "source": "app", "value": "对采样 Buffer 执行多轮 mini-batch 反向传播更新的纯 GPU 密集计算时间。", "healthy": "期间 GPU 功耗紧贴 TDP 高效压榨。", "anomaly": "过长且伴随 KL 暴涨说明 update_epochs 或 UTD 过高，可减少重复更新轮数。"}, "buffer_fill_pct": {"title": "经验池水位 (Replay / Rollout Buffer %)", "profile": "rl", "unit": "%", "source": "app", "value": "显存/内存经验缓冲区填充进度。", "healthy": "按采样节奏规律填满或达预热阈值后稳定循环覆盖。", "anomaly": "注意为后续反向传播激活值预留至少 15%–20% 显存余量，避免采样结束进 Update 瞬间 OOM。"}, "utd_ratio": {"title": "更新-采样比 (UTD Ratio)", "profile": "rl", "unit": "", "source": "app", "value": "每采集 1 步环境数据执行的梯度更新比例（Update-To-Data），权衡样本效率与过拟合风险。", "healthy": "与算法正则化能力（如 LayerNorm / Reset / Clip）匹配。", "anomaly": "盲目调高 UTD 虽能拉高表面 GPU 利用率，但极易引发 Q 值高估与策略突变。"}, "num_envs": {"title": "并行仿真环境数 (Parallel Envs)", "profile": "rl", "unit": "envs", "source": "app", "value": "GPU 矢量化物理仿真（如 Isaac Lab / Brax）并发环境实例规模，决定采样期能否喂饱显卡。", "healthy": "在显存安全边界内最大化（如 2048–8192 envs）以消除采样低功耗气泡。", "anomaly": "过小会导致显卡在采样期长期处于低功耗假忙状态。"}}};
+window.INITIAL_SNAPSHOT = {"schema_version": "colab_studio_v1", "studio_version": "1.0.0", "attribution": {"inspired_by": "cyscjl/agy-colab-panel", "upstream_url": "https://github.com/cyscjl/agy-colab-panel", "upstream_author": "@cyscjl", "compatibility": "bridge.json v1 + colab_obs_v2", "license": "MIT"}, "updated_at": "2026-12-08T00:16:33-08:00", "job_name": "demo-sft-grpo-a100", "command": null, "log_path": null, "active_profiles": ["colab", "hardware", "training", "inference", "rl"], "pinned_metrics": [], "auto_profile_mode": false, "gpu": {"has_gpu": true, "allocation_state": "ALLOCATED_RUNNING", "requested_tier": "A100", "actual_model": "NVIDIA A100-SXM4-40GB", "vram_used_gb": 33.8, "vram_total_gb": 40.0, "vram_alloc_pct": 84.5, "gpu_util_pct": 86.8, "mem_util_pct": 85.8, "power_w": 164.1, "power_limit_w": 400.0, "power_tdp_pct": 41.0, "temp_c": 58.2, "sm_clock_mhz": 1410, "throttle_reasons": null, "ecc_dbe": 0, "session_name": "studio-a100-94487", "alloc_round": null, "alloc_max_rounds": null}, "account": {"tier": "PRO+", "cu_balance": 917.2, "cu_burn_rate_per_hr": 11.8, "estimated_remaining_hours": 77.8, "active_sessions": 1, "eligible_gpus": ["H100", "G4", "A100", "L4", "T4"], "eligible_tpus": ["V6E1", "V5E1"], "proxy_mode": "env_http"}, "runtime": {"status": "RUNNING", "current_stage": "Stage 2: GRPO / RL Policy Alignment + vLLM Rollout", "current_task": "[demo] step=40/200 loss=0.7261 val_loss=0.7917 grad_norm=1.392 mfu_pct=19.2 tokens_per_sec=7029 lr=2.71e-04 step_time_ms=559.9", "progress_current": 40, "progress_total": 200, "progress_pct": 20.0, "eta_s": 4, "error_count": 1, "exit_code": null, "heartbeat_age_s": 0.0, "heartbeat_health": "LIVE"}, "keepalive": {"enabled": true, "interval_s": 240.0, "target_session": "studio-a100-94487", "last_mode": "standby", "ping_count": 0, "last_ping_at": null, "next_ping_in_s": 0.0, "idle_timeout_s": 5400.0, "idle_remaining_s": 5400.0, "idle_remaining_min": 90.0, "last_error": null}, "sniper": {"state": "IDLE", "candidates": ["H100", "G4", "A100", "L4", "T4"], "dropped_tiers": [], "current_round": 0, "max_rounds": 40, "poll_interval_s": 45.0, "min_vram_gb": 0.0, "min_cu_balance": 50.0, "drop_on_oom": true, "auto_keepalive": true, "current_target": null, "acquired_session": null, "acquired_tier": null, "backoff_multiplier": 1.0, "last_error": null, "tier_profiles": {}, "recent_logs": []}, "stages": [{"id": "Stage 1", "name": "Stage 1: SFT Pre-Warm & Compile (A100 40GB)", "status": "DONE"}, {"id": "Stage 2", "name": "Stage 2: GRPO / RL Policy Alignment + vLLM Rollout", "status": "RUNNING"}], "hw_series": [{"idx": 1, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.3, "power_tdp_pct": 83.5, "power_w": 334.1, "mem_util_pct": 70.1, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 67.9, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 2, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 91.6, "power_tdp_pct": 82.0, "power_w": 327.9, "mem_util_pct": 65.2, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.5, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 3, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.7, "power_tdp_pct": 86.4, "power_w": 345.7, "mem_util_pct": 69.8, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 66.6, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 4, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.0, "power_tdp_pct": 83.8, "power_w": 335.4, "mem_util_pct": 66.0, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 66.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 5, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.7, "power_tdp_pct": 79.5, "power_w": 318.0, "mem_util_pct": 66.0, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 65.9, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 6, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 91.3, "power_tdp_pct": 82.0, "power_w": 327.8, "mem_util_pct": 71.3, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 67.6, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 7, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.5, "power_tdp_pct": 81.0, "power_w": 323.9, "mem_util_pct": 64.8, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.2, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 8, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.4, "power_tdp_pct": 81.8, "power_w": 327.4, "mem_util_pct": 65.7, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.2, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 9, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.2, "power_tdp_pct": 85.9, "power_w": 343.5, "mem_util_pct": 72.9, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.0, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 10, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.3, "power_tdp_pct": 81.3, "power_w": 325.4, "mem_util_pct": 73.0, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.8, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 11, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.4, "power_tdp_pct": 85.1, "power_w": 340.4, "mem_util_pct": 68.2, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 12, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.7, "power_tdp_pct": 81.3, "power_w": 325.1, "mem_util_pct": 71.8, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.0, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 13, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 91.2, "power_tdp_pct": 83.0, "power_w": 332.2, "mem_util_pct": 64.2, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 66.0, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 14, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 90.9, "power_tdp_pct": 80.9, "power_w": 323.5, "mem_util_pct": 66.3, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 67.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 15, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 90.5, "power_tdp_pct": 82.7, "power_w": 330.7, "mem_util_pct": 64.4, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 67.8, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 16, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 94.8, "power_tdp_pct": 84.9, "power_w": 339.6, "mem_util_pct": 70.3, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 67.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 17, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.6, "power_tdp_pct": 80.2, "power_w": 320.8, "mem_util_pct": 71.2, "vram_alloc_pct": 81.0, "vram_used_gb": 32.4, "temp_c": 68.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 18, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.8, "power_tdp_pct": 38.0, "power_w": 152.0, "mem_util_pct": 89.4, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 54.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 19, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.8, "power_tdp_pct": 35.0, "power_w": 140.0, "mem_util_pct": 85.1, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 20, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 94.9, "power_tdp_pct": 37.2, "power_w": 149.0, "mem_util_pct": 85.5, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 54.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 21, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.7, "power_tdp_pct": 37.1, "power_w": 148.3, "mem_util_pct": 89.3, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 53.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 22, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.6, "power_tdp_pct": 36.5, "power_w": 146.0, "mem_util_pct": 86.8, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.5, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 23, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.9, "power_tdp_pct": 36.2, "power_w": 144.7, "mem_util_pct": 86.2, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 54.1, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 24, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.2, "power_tdp_pct": 38.4, "power_w": 153.7, "mem_util_pct": 86.1, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 54.6, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 25, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.2, "power_tdp_pct": 37.6, "power_w": 150.6, "mem_util_pct": 89.1, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 53.8, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 26, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.8, "power_tdp_pct": 38.2, "power_w": 152.9, "mem_util_pct": 88.3, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 53.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 27, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.5, "power_tdp_pct": 35.9, "power_w": 143.4, "mem_util_pct": 87.7, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 53.5, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 28, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 92.9, "power_tdp_pct": 34.6, "power_w": 138.6, "mem_util_pct": 89.9, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 29, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.5, "power_tdp_pct": 35.4, "power_w": 141.4, "mem_util_pct": 88.3, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 53.5, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 30, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.8, "power_tdp_pct": 37.1, "power_w": 148.5, "mem_util_pct": 89.5, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 54.6, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 31, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.8, "power_tdp_pct": 36.8, "power_w": 147.1, "mem_util_pct": 86.4, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.5, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 32, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.5, "power_tdp_pct": 36.4, "power_w": 145.5, "mem_util_pct": 88.2, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.1, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 33, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 94.9, "power_tdp_pct": 37.0, "power_w": 148.2, "mem_util_pct": 86.8, "vram_alloc_pct": 81.5, "vram_used_gb": 32.6, "temp_c": 55.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 34, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 96.8, "power_tdp_pct": 86.7, "power_w": 346.7, "mem_util_pct": 71.6, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 71.7, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 35, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 93.2, "power_tdp_pct": 86.9, "power_w": 347.5, "mem_util_pct": 76.0, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 71.0, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 36, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 86.3, "power_tdp_pct": 43.4, "power_w": 173.6, "mem_util_pct": 85.6, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 59.4, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 37, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 87.3, "power_tdp_pct": 44.0, "power_w": 176.0, "mem_util_pct": 81.5, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 57.3, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 38, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 96.2, "power_tdp_pct": 86.8, "power_w": 347.3, "mem_util_pct": 73.4, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 71.9, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 39, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 95.4, "power_tdp_pct": 83.8, "power_w": 335.4, "mem_util_pct": 76.7, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 69.9, "sm_clock_mhz": 1410, "ecc_dbe": 0}, {"idx": 40, "ts": "2026-12-08T00:16:33-08:00", "gpu_util_pct": 86.8, "power_tdp_pct": 41.0, "power_w": 164.1, "mem_util_pct": 85.8, "vram_alloc_pct": 84.5, "vram_used_gb": 33.8, "temp_c": 58.2, "sm_clock_mhz": 1410, "ecc_dbe": 0}], "cu_series": [{"x": 1, "y": 918.37, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 918.34, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 918.31, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 918.28, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 918.25, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 918.22, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 918.19, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 918.16, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 918.13, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 918.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 918.07, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 918.04, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 918.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 917.98, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 917.95, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 917.92, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 917.89, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 917.86, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 917.83, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 917.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 917.77, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 917.74, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 917.71, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 917.68, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 917.65, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 917.62, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 917.59, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 917.56, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 917.53, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 917.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 917.47, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 917.44, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 917.41, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 917.38, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 917.35, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 917.32, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 917.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 917.26, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 917.23, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 917.2, "ts": "2026-12-08T00:16:33-08:00"}], "metrics": {"loss": [{"x": 1, "y": 2.2086, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 2.1177, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 2.0877, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 1.9748, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 1.9152, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 1.8693, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 1.7882, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 1.7354, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 1.6659, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 1.6169, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 1.5849, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 1.5049, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 1.4549, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 1.4164, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 1.4078, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 1.3228, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 1.2994, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 1.285, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 1.2073, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 1.1936, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 1.1403, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 1.132, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 1.0975, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 1.0535, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 1.0665, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 1.0379, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 0.9927, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.9453, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.934, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.9219, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.9203, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.9035, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.8673, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.8682, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.847, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.8159, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.7876, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.7775, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.7621, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.7261, "ts": "2026-12-08T00:16:33-08:00"}], "val_loss": [{"x": 1, "y": 2.274, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 2.1871, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 2.1413, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 2.0362, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 1.9772, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 1.9324, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 1.8471, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 1.8095, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 1.7361, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 1.6817, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 1.6355, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 1.5701, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 1.5235, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 1.4771, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 1.4597, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 1.3964, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 1.3701, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 1.3496, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 1.2772, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 1.2498, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 1.1909, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 1.2047, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 1.1724, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 1.1043, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 1.1252, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 1.0902, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 1.0542, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.9996, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.9991, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.9915, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.9816, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.9606, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.9358, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.933, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.8996, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.8804, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.8594, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.8468, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.8241, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.7917, "ts": "2026-12-08T00:16:33-08:00"}], "grad_norm": [{"x": 1, "y": 1.047, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 1.227, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 1.07, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 1.224, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 0.942, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 1.009, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 1.051, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 1.273, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 1.12, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 1.276, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 1.035, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 1.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 1.034, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 1.011, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 1.395, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 1.145, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 1.202, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 1.298, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 1.405, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 1.19, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 1.175, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 1.218, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 1.137, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 1.307, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 1.154, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 0.943, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 1.104, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 15.83, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 1.223, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 1.009, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 1.019, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 1.152, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 1.216, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 1.411, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.948, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 1.368, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 1.168, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 1.33, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 1.004, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 1.392, "ts": "2026-12-08T00:16:33-08:00"}], "mfu_pct": [{"x": 1, "y": 46.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 47.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 47.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 47.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 48.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 44.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 47.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 44.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 46.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 46.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 48.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 47.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 45.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 45.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 47.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 47.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 45.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 17.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 18.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 18.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 18.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 20.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 18.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 20.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 17.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 20.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 18.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 20.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 20.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 18.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 17.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 17.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 19.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 46.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 45.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 19.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 20.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 45.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 48.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 19.2, "ts": "2026-12-08T00:16:33-08:00"}], "tokens_per_sec": [{"x": 1, "y": 16880.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 16445.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 16448.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 16995.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 16462.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 17032.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 17098.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 16557.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 17021.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 16609.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 16900.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 16448.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 16961.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 17045.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 16516.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 16595.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 16838.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 7393.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 6749.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 7248.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 6766.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 6780.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 7226.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 6779.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 7269.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 7373.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 6955.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 7372.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 7355.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 7441.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 7385.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 7330.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 6927.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 16655.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 16533.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 7444.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 6705.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 16700.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 16656.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 7029.0, "ts": "2026-12-08T00:16:33-08:00"}], "lr": [{"x": 1, "y": 0.0003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 0.0003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 0.0003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 0.0003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 0.0003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 0.000299, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 0.000299, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 0.000299, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 0.000298, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 0.000298, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 0.000298, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 0.000297, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 0.000297, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 0.000296, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 0.000296, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 0.000295, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 0.000295, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 0.000294, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 0.000293, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 0.000293, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 0.000292, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 0.000291, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 0.00029, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 0.000289, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 0.000289, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 0.000288, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 0.000287, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.000286, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.000285, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.000284, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.000283, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.000281, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.00028, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.000279, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.000278, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.000277, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.000275, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.000274, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.000273, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.000271, "ts": "2026-12-08T00:16:33-08:00"}], "step_time_ms": [{"x": 1, "y": 243.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 226.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 226.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 239.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 233.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 241.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 242.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 247.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 252.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 230.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 227.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 244.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 252.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 242.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 252.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 241.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 247.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 575.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 551.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 551.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 566.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 568.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 566.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 574.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 560.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 571.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 559.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 567.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 553.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 554.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 555.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 566.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 573.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 231.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 232.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 554.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 571.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 236.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 250.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 559.9, "ts": "2026-12-08T00:16:33-08:00"}], "ttft_ms": [{"x": 1, "y": 71.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 67.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 66.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 70.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 66.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 72.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 64.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 76.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 64.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 66.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 71.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 62.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 75.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 68.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 72.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 69.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 63.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 75.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 66.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 75.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 69.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 67.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 76.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 67.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 69.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 73.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 72.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 76.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 62.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 63.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 67.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 69.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 70.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 67.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 74.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 64.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 62.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 68.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 63.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 70.7, "ts": "2026-12-08T00:16:33-08:00"}], "tpot_ms": [{"x": 1, "y": 14.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 15.26, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 13.41, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 15.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 15.87, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 13.65, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 15.23, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 13.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 13.33, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 15.77, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 15.74, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 14.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 14.51, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 15.94, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 14.56, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 13.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 14.74, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 28.76, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 29.45, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 28.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 30.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 30.47, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 27.27, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 30.12, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 28.66, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 29.16, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 27.28, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 27.35, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 29.59, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 27.92, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 30.04, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 30.15, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 27.87, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 14.04, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 13.54, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 28.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 28.95, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 15.09, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 13.69, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 30.55, "ts": "2026-12-08T00:16:33-08:00"}], "p99_ms": [{"x": 1, "y": 277.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 258.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 258.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 272.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 266.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 275.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 276.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 282.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 287.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 263.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 259.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 279.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 288.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 276.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 288.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 275.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 281.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 655.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 628.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 628.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 646.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 647.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 645.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 654.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 638.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 651.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 638.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 646.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 631.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 631.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 633.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 646.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 653.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 263.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 264.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 632.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 651.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 269.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 285.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 638.3, "ts": "2026-12-08T00:16:33-08:00"}], "kv_cache_pct": [{"x": 1, "y": 52.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 53.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 54.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 54.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 55.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 56.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 56.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 57.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 58.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 59.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 59.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 60.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 61.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 61.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 62.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 63.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 63.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 64.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 65.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 66.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 66.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 67.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 68.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 68.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 69.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 70.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 70.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 71.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 72.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 73.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 73.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 74.4, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 75.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 75.8, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 76.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 77.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 77.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 78.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 79.3, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 80.0, "ts": "2026-12-08T00:16:33-08:00"}], "episode_reward": [{"x": 1, "y": 14.32, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 18.34, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 20.77, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 21.78, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 25.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 24.95, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 28.48, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 29.31, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 32.16, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 33.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 34.71, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 38.59, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 38.36, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 40.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 43.05, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 43.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 46.58, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 45.86, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 47.44, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 47.69, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 49.38, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 50.44, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 53.21, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 53.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 52.89, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 53.77, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 55.68, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 58.65, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 57.66, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 58.97, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 58.56, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 60.37, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 59.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 61.77, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 63.71, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 64.08, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 62.95, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 64.86, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 64.36, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 64.78, "ts": "2026-12-08T00:16:33-08:00"}], "entropy": [{"x": 1, "y": 1.376, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 1.305, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 1.238, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 1.175, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 1.114, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 1.057, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 1.003, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 0.952, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 0.903, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 0.857, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 0.813, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 0.771, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 0.732, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 0.694, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 0.658, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 0.625, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 0.593, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 0.562, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 0.533, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 0.506, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 0.48, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 0.456, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 0.432, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 0.41, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 0.389, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 0.369, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 0.35, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.332, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.315, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.299, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.284, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.269, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.255, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.242, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.23, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.218, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.207, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.196, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.186, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.177, "ts": "2026-12-08T00:16:33-08:00"}], "approx_kl": [{"x": 1, "y": 0.0159, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 0.0109, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 0.0117, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 0.0166, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 0.0111, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 0.0117, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 0.0167, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 0.0117, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 0.0132, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 0.0173, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 0.019, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 0.0197, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 0.0176, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 0.0157, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 0.0168, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 0.0146, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 0.0131, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 0.0174, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 0.0188, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 0.0177, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 0.0165, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 0.0132, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 0.0125, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 0.0199, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 0.0129, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 0.0195, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 0.0195, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.0197, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.014, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.0134, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.0129, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.064, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.064, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.064, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.064, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.064, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.0108, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.0179, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.017, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.0187, "ts": "2026-12-08T00:16:33-08:00"}], "clip_fraction": [{"x": 1, "y": 0.128, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 0.1, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 0.143, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 0.129, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 0.099, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 0.097, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 0.11, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 0.123, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 0.101, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 0.099, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 0.113, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 0.093, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 0.115, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 0.141, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 0.104, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 0.123, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 0.095, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 0.097, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 0.117, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 0.137, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 0.094, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 0.091, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 0.118, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 0.129, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 0.137, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 0.12, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 0.109, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 0.132, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 0.11, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 0.095, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 0.117, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 0.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 0.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 0.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 0.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 0.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 0.091, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 0.13, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 0.126, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 0.131, "ts": "2026-12-08T00:16:33-08:00"}], "rollout_time_s": [{"x": 1, "y": 4.76, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 4.79, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 4.69, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 4.6, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 4.78, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 4.92, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 4.99, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 5.13, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 4.94, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 4.88, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 4.56, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 4.59, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 5.02, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 4.99, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 4.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 4.88, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 5.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 4.5, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 4.69, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 4.97, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 4.78, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 4.62, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 4.99, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 5.19, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 5.01, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 4.68, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 5.08, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 5.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 5.2, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 5.09, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 4.7, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 5.14, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 5.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 4.96, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 4.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 4.96, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 4.87, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 4.69, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 5.18, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 5.08, "ts": "2026-12-08T00:16:33-08:00"}], "train_time_s": [{"x": 1, "y": 1.92, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 2, "y": 2.0, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 3, "y": 2.07, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 4, "y": 1.95, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 5, "y": 1.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 6, "y": 1.94, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 7, "y": 2.05, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 8, "y": 2.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 9, "y": 1.97, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 10, "y": 2.26, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 11, "y": 2.28, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 12, "y": 2.29, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 13, "y": 2.05, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 14, "y": 2.11, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 15, "y": 2.02, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 16, "y": 1.98, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 17, "y": 2.06, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 18, "y": 1.94, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 19, "y": 2.16, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 20, "y": 2.24, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 21, "y": 2.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 22, "y": 2.03, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 23, "y": 2.12, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 24, "y": 2.07, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 25, "y": 1.91, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 26, "y": 1.99, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 27, "y": 2.17, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 28, "y": 2.18, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 29, "y": 1.98, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 30, "y": 2.07, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 31, "y": 2.28, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 32, "y": 1.9, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 33, "y": 2.26, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 34, "y": 2.03, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 35, "y": 2.27, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 36, "y": 1.97, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 37, "y": 2.09, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 38, "y": 2.16, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 39, "y": 2.26, "ts": "2026-12-08T00:16:33-08:00"}, {"x": 40, "y": 2.26, "ts": "2026-12-08T00:16:33-08:00"}]}, "events": [{"ts": "2026-12-08T00:16:33-08:00", "kind": "keepalive", "message": "已开启 4 分钟双态无感保活 (Session=studio-a100-94487)"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "allocated", "message": "拿卡成功: T4 (Session=studio-t4-10214)"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "oom", "message": "检测到显存溢出 (OOM): RuntimeError: CUDA out of memory (OOM_VRAM_WALL on T4 16GB; --drop-on-oom escalating -> A100 40GB)"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "stopped", "message": "已释放会话 studio-t4-10214"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "stage", "message": "进入阶段 Stage 1: SFT Pre-Warm & Compile (A100 40GB)"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "allocated", "message": "拿卡成功: A100 (Session=studio-a100-94487)"}, {"ts": "2026-12-08T00:16:33-08:00", "kind": "stage", "message": "进入阶段 Stage 2: GRPO / RL Policy Alignment + vLLM Rollout"}], "log_tail": ["[sniper] Round 1/40: Trying T4 (16GB) -> Allocated T4 session 'studio-t4-10214'", "RuntimeError: CUDA out of memory (OOM_VRAM_WALL on T4 16GB; --drop-on-oom escalating -> A100 40GB)", "Stopping T4 session 'studio-t4-10214'", "==== Stage 1: SFT Pre-Warm & Compile (A100 40GB) ====", "Allocated A100 session 'studio-a100-94487' successfully", "[demo] step=1/200 loss=2.2086 val_loss=2.274 grad_norm=1.047 mfu_pct=46.6 tokens_per_sec=16880 lr=3.00e-04 step_time_ms=243.4", "[demo] step=2/200 loss=2.1177 val_loss=2.1871 grad_norm=1.227 mfu_pct=47.1 tokens_per_sec=16445 lr=3.00e-04 step_time_ms=226.8", "[demo] step=3/200 loss=2.0877 val_loss=2.1413 grad_norm=1.07 mfu_pct=47.3 tokens_per_sec=16448 lr=3.00e-04 step_time_ms=226.5", "[demo] step=4/200 loss=1.9748 val_loss=2.0362 grad_norm=1.224 mfu_pct=47.4 tokens_per_sec=16995 lr=3.00e-04 step_time_ms=239.3", "[demo] step=5/200 loss=1.9152 val_loss=1.9772 grad_norm=0.942 mfu_pct=48.2 tokens_per_sec=16462 lr=3.00e-04 step_time_ms=233.7", "[demo] step=6/200 loss=1.8693 val_loss=1.9324 grad_norm=1.009 mfu_pct=44.9 tokens_per_sec=17032 lr=2.99e-04 step_time_ms=241.5", "[demo] step=7/200 loss=1.7882 val_loss=1.8471 grad_norm=1.051 mfu_pct=47.8 tokens_per_sec=17098 lr=2.99e-04 step_time_ms=242.2", "[demo] step=8/200 loss=1.7354 val_loss=1.8095 grad_norm=1.273 mfu_pct=44.8 tokens_per_sec=16557 lr=2.99e-04 step_time_ms=247.7", "[demo] step=9/200 loss=1.6659 val_loss=1.7361 grad_norm=1.12 mfu_pct=46.4 tokens_per_sec=17021 lr=2.98e-04 step_time_ms=252.4", "[demo] step=10/200 loss=1.6169 val_loss=1.6817 grad_norm=1.276 mfu_pct=46.2 tokens_per_sec=16609 lr=2.98e-04 step_time_ms=230.9", "[demo] step=11/200 loss=1.5849 val_loss=1.6355 grad_norm=1.035 mfu_pct=48.1 tokens_per_sec=16900 lr=2.98e-04 step_time_ms=227.4", "[demo] step=12/200 loss=1.5049 val_loss=1.5701 grad_norm=1.4 mfu_pct=47.8 tokens_per_sec=16448 lr=2.97e-04 step_time_ms=244.8", "[demo] step=13/200 loss=1.4549 val_loss=1.5235 grad_norm=1.034 mfu_pct=45.4 tokens_per_sec=16961 lr=2.97e-04 step_time_ms=252.8", "[demo] step=14/200 loss=1.4164 val_loss=1.4771 grad_norm=1.011 mfu_pct=45.1 tokens_per_sec=17045 lr=2.96e-04 step_time_ms=242.3", "[demo] step=15/200 loss=1.4078 val_loss=1.4597 grad_norm=1.395 mfu_pct=47.7 tokens_per_sec=16516 lr=2.96e-04 step_time_ms=252.8", "[demo] step=16/200 loss=1.3228 val_loss=1.3964 grad_norm=1.145 mfu_pct=47.8 tokens_per_sec=16595 lr=2.95e-04 step_time_ms=241.5", "[demo] step=17/200 loss=1.2994 val_loss=1.3701 grad_norm=1.202 mfu_pct=45.0 tokens_per_sec=16838 lr=2.95e-04 step_time_ms=247.0", "[demo] step=18/200 loss=1.285 val_loss=1.3496 grad_norm=1.298 mfu_pct=17.7 tokens_per_sec=7393 lr=2.94e-04 step_time_ms=575.3", "[demo] step=19/200 loss=1.2073 val_loss=1.2772 grad_norm=1.405 mfu_pct=18.1 tokens_per_sec=6749 lr=2.93e-04 step_time_ms=551.0", "==== Stage 2: GRPO / RL Policy Alignment + vLLM Rollout ====", "[demo] step=20/200 loss=1.1936 val_loss=1.2498 grad_norm=1.19 mfu_pct=18.4 tokens_per_sec=7248 lr=2.93e-04 step_time_ms=551.2", "[demo] step=21/200 loss=1.1403 val_loss=1.1909 grad_norm=1.175 mfu_pct=18.2 tokens_per_sec=6766 lr=2.92e-04 step_time_ms=566.7", "[demo] step=22/200 loss=1.132 val_loss=1.2047 grad_norm=1.218 mfu_pct=20.3 tokens_per_sec=6780 lr=2.91e-04 step_time_ms=568.0", "[demo] step=23/200 loss=1.0975 val_loss=1.1724 grad_norm=1.137 mfu_pct=18.7 tokens_per_sec=7226 lr=2.90e-04 step_time_ms=566.1", "[demo] step=24/200 loss=1.0535 val_loss=1.1043 grad_norm=1.307 mfu_pct=20.7 tokens_per_sec=6779 lr=2.89e-04 step_time_ms=574.4", "[demo] step=25/200 loss=1.0665 val_loss=1.1252 grad_norm=1.154 mfu_pct=17.8 tokens_per_sec=7269 lr=2.89e-04 step_time_ms=560.3", "[demo] step=26/200 loss=1.0379 val_loss=1.0902 grad_norm=0.943 mfu_pct=20.5 tokens_per_sec=7373 lr=2.88e-04 step_time_ms=571.1", "[demo] step=27/200 loss=0.9927 val_loss=1.0542 grad_norm=1.104 mfu_pct=18.9 tokens_per_sec=6955 lr=2.87e-04 step_time_ms=559.7", "[demo] step=28/200 loss=0.9453 val_loss=0.9996 grad_norm=15.83 mfu_pct=20.8 tokens_per_sec=7372 lr=2.86e-04 step_time_ms=567.3", "[demo] step=29/200 loss=0.934 val_loss=0.9991 grad_norm=1.223 mfu_pct=20.4 tokens_per_sec=7355 lr=2.85e-04 step_time_ms=553.7", "[demo] step=30/200 loss=0.9219 val_loss=0.9915 grad_norm=1.009 mfu_pct=18.1 tokens_per_sec=7441 lr=2.84e-04 step_time_ms=554.0", "[demo] step=31/200 loss=0.9203 val_loss=0.9816 grad_norm=1.019 mfu_pct=17.9 tokens_per_sec=7385 lr=2.83e-04 step_time_ms=555.8", "[demo] step=32/200 loss=0.9035 val_loss=0.9606 grad_norm=1.152 mfu_pct=17.6 tokens_per_sec=7330 lr=2.81e-04 step_time_ms=566.8", "[demo] step=33/200 loss=0.8673 val_loss=0.9358 grad_norm=1.216 mfu_pct=19.3 tokens_per_sec=6927 lr=2.80e-04 step_time_ms=573.6", "[demo] step=34/200 loss=0.8682 val_loss=0.933 grad_norm=1.411 mfu_pct=46.7 tokens_per_sec=16655 lr=2.79e-04 step_time_ms=231.2", "[demo] step=35/200 loss=0.847 val_loss=0.8996 grad_norm=0.948 mfu_pct=45.1 tokens_per_sec=16533 lr=2.78e-04 step_time_ms=232.3", "[demo] step=36/200 loss=0.8159 val_loss=0.8804 grad_norm=1.368 mfu_pct=19.2 tokens_per_sec=7444 lr=2.77e-04 step_time_ms=554.7", "[demo] step=37/200 loss=0.7876 val_loss=0.8594 grad_norm=1.168 mfu_pct=20.1 tokens_per_sec=6705 lr=2.75e-04 step_time_ms=571.7", "[demo] step=38/200 loss=0.7775 val_loss=0.8468 grad_norm=1.33 mfu_pct=45.4 tokens_per_sec=16700 lr=2.74e-04 step_time_ms=236.4", "[demo] step=39/200 loss=0.7621 val_loss=0.8241 grad_norm=1.004 mfu_pct=48.2 tokens_per_sec=16656 lr=2.73e-04 step_time_ms=250.5", "[demo] step=40/200 loss=0.7261 val_loss=0.7917 grad_norm=1.392 mfu_pct=19.2 tokens_per_sec=7029 lr=2.71e-04 step_time_ms=559.9"], "diagnostics": [{"id": "RL_ENTROPY_COLLAPSE", "severity": "warning", "title": "RL 策略熵断崖坍缩 (从 1.376 跌至 0.177，跌幅 >85%)", "detail": "策略过早退化为确定性输出，丧失探索能力；即使 GPU 100% 满载也可能在局部次优死胡同空转。", "action": "联看 Episode Reward 是否停滞；适当上调熵奖励系数 `ent_coef` 或检查动作空间边界缩放。", "related_metrics": ["entropy", "episode_reward", "power_tdp_pct"]}]};
+  </script>
+  <script>/* Dual-Layer Hover Educational Diagnostic Tooltip Controller */
+(function () {
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getMeta(key) {
+    const cat = (window.STUDIO_CATALOG && window.STUDIO_CATALOG.metrics) || {};
+    if (cat[key]) return cat[key];
+    return {
+      title: key + " (Custom Metric)",
+      unit: "",
+      value: "自动发现的自定义业务曲线 `" + key + "`。",
+      healthy: "保持预期收敛或稳态波动。",
+      anomaly: "结合同步时间轴上的 GPU 功耗与显存带宽排查尖刺。"
+    };
+  }
+
+  function positionTip(ev) {
+    const el = document.getElementById("hover-tip");
+    if (!el || el.style.display === "none") return;
+    const pad = 14;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = el.getBoundingClientRect();
+    let x = ev.clientX + pad;
+    let y = ev.clientY + pad;
+    if (x + rect.width > vw - 8) x = Math.max(8, ev.clientX - rect.width - pad);
+    if (y + rect.height > vh - 8) y = Math.max(8, ev.clientY - rect.height - pad);
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+  }
+
+  window.StudioTip = {
+    esc: esc,
+    getMeta: getMeta,
+    move: positionTip,
+    hide: function () {
+      const el = document.getElementById("hover-tip");
+      if (el) el.style.display = "none";
+    },
+    showMetric: function (ev, metricKey, liveBadge, statsLine) {
+      const el = document.getElementById("hover-tip");
+      if (!el) return;
+      const m = getMeta(metricKey);
+      el.innerHTML =
+        '<div class="ht-title"><span>📊 ' + esc(m.title) + "</span>" +
+        (liveBadge ? '<span class="ht-val">' + esc(liveBadge) + "</span>" : "") +
+        "</div>" +
+        (statsLine ? '<div style="font-family:var(--mono);font-size:11px;color:#94a3b8;margin-bottom:5px">' + esc(statsLine) + "</div>" : "") +
+        '<div class="ht-row"><span class="ht-tag">💡 指标价值：</span>' + esc(m.value) + "</div>" +
+        '<div class="ht-row"><span class="ht-tag">✅ 健康形态：</span>' + esc(m.healthy) + "</div>" +
+        '<div class="ht-row"><span class="ht-tag">🛠️ 异常排障：</span>' + esc(m.anomaly) + "</div>";
+      el.style.display = "block";
+      positionTip(ev);
+    },
+    showCustom: function (ev, title, badge, body, extra) {
+      const el = document.getElementById("hover-tip");
+      if (!el) return;
+      el.innerHTML =
+        '<div class="ht-title"><span>' + esc(title) + "</span>" +
+        (badge ? '<span class="ht-val">' + esc(badge) + "</span>" : "") +
+        "</div>" +
+        '<div class="ht-row">' + esc(body) + "</div>" +
+        (extra ? '<div class="ht-row" style="color:#94a3b8">' + esc(extra) + "</div>" : "");
+      el.style.display = "block";
+      positionTip(ev);
+    }
+  };
+})();
+
+
+/* High-DPI Canvas Chart Engine with Compute-Bubble Overlay & Time-Synced Crosshair */
+(function () {
+  const REGISTRY = [];
+  let syncRatio = null; // Normalized [0, 1] x-position shared across all active charts
+
+  function clearRegistry() {
+    REGISTRY.length = 0;
+  }
+
+  function redrawAllSynced() {
+    for (let i = 0; i < REGISTRY.length; i++) {
+      REGISTRY[i].paint();
+    }
+  }
+
+  function fmtNum(v) {
+    if (v == null || Number.isNaN(v)) return "—";
+    const abs = Math.abs(v);
+    if (abs >= 1000) return v.toFixed(0);
+    if (abs >= 10) return v.toFixed(1);
+    if (abs >= 1) return v.toFixed(3);
+    if (abs === 0) return "0";
+    return v.toExponential(2);
+  }
+
+  /**
+   * Draw an interactive single-series OR dual-series overlay chart.
+   * opts: {
+   *   canvasId, primaryKey, primaryPts: [{x, y, ts}], primaryColor,
+   *   secondaryKey?, secondaryPts?: [{x, y, ts}], secondaryColor?,
+   *   shadeGapAbove?: number (e.g. 22 -> shades Compute Bubble when primary - secondary > 22!),
+   *   fixedRange?: [minY, maxY], thresholdY?: {value, label, color}, emptyText
+   * }
+   */
+  function mountChart(opts) {
+    const canvas = document.getElementById(opts.canvasId);
+    if (!canvas) return;
+
+    const pPts = opts.primaryPts || [];
+    const sPts = opts.secondaryPts || [];
+
+    function paint() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(160, rect.width || 300);
+      const h = Math.max(110, rect.height || 175);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      if (!pPts.length && !sPts.length) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11.5px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(opts.emptyText || "等待实时遥测点...", w / 2, h / 2);
+        ctx.restore();
+        return;
+      }
+
+      const padL = 40, padR = 12, padT = 12, padB = 22;
+      const cw = Math.max(40, w - padL - padR);
+      const ch = Math.max(40, h - padT - padB);
+
+      const allY = [];
+      pPts.forEach(p => allY.push(p.y));
+      sPts.forEach(p => allY.push(p.y));
+      if (opts.thresholdY) allY.push(opts.thresholdY.value);
+
+      let minY, maxY;
+      if (opts.fixedRange) {
+        minY = opts.fixedRange[0];
+        maxY = opts.fixedRange[1];
+      } else {
+        minY = Math.min.apply(null, allY);
+        maxY = Math.max.apply(null, allY);
+        if (maxY - minY < 1e-6) {
+          minY -= 1;
+          maxY += 1;
+        } else {
+          const margin = (maxY - minY) * 0.1;
+          minY -= margin;
+          maxY += margin;
+        }
+      }
+
+      const basePts = pPts.length >= sPts.length ? pPts : sPts;
+      const n = basePts.length;
+      const xOfIdx = (i, len) => padL + (len <= 1 ? cw / 2 : (i / (len - 1)) * cw);
+      const yOfVal = (v) => padT + ch - ((v - minY) / Math.max(1e-9, maxY - minY)) * ch;
+
+      // Grid lines
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.13)";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10px monospace";
+      ctx.textAlign = "right";
+      for (let g = 0; g <= 3; g++) {
+        const gy = padT + (g / 3) * ch;
+        const gv = maxY - (g / 3) * (maxY - minY);
+        ctx.beginPath();
+        ctx.moveTo(padL, gy);
+        ctx.lineTo(padL + cw, gy);
+        ctx.stroke();
+        ctx.fillText(fmtNum(gv), padL - 5, gy + 3);
+      }
+
+      // Optional warning threshold line (e.g. 82°C thermal wall)
+      if (opts.thresholdY) {
+        const ty = yOfVal(opts.thresholdY.value);
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = opts.thresholdY.color || "rgba(239, 68, 68, 0.7)";
+        ctx.beginPath();
+        ctx.moveTo(padL, ty);
+        ctx.lineTo(padL + cw, ty);
+        ctx.stroke();
+        ctx.fillStyle = opts.thresholdY.color || "#ef4444";
+        ctx.textAlign = "left";
+        ctx.fillText(opts.thresholdY.label || "", padL + 4, Math.max(11, ty - 3));
+        ctx.restore();
+      }
+
+      // Compute-Bubble Gap Shading when primary (GPU Util %) >> secondary (Power % TDP)
+      if (opts.shadeGapAbove != null && pPts.length > 1 && sPts.length === pPts.length) {
+        ctx.save();
+        for (let i = 0; i < pPts.length - 1; i++) {
+          const gap0 = pPts[i].y - sPts[i].y;
+          const gap1 = pPts[i + 1].y - sPts[i + 1].y;
+          if (gap0 > opts.shadeGapAbove || gap1 > opts.shadeGapAbove) {
+            ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+            ctx.beginPath();
+            ctx.moveTo(xOfIdx(i, pPts.length), yOfVal(pPts[i].y));
+            ctx.lineTo(xOfIdx(i + 1, pPts.length), yOfVal(pPts[i + 1].y));
+            ctx.lineTo(xOfIdx(i + 1, pPts.length), yOfVal(sPts[i + 1].y));
+            ctx.lineTo(xOfIdx(i, pPts.length), yOfVal(sPts[i].y));
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      }
+
+      function drawSeries(pts, color, fillAlpha) {
+        if (!pts.length) return;
+        if (fillAlpha && pts.length > 1) {
+          ctx.save();
+          ctx.fillStyle = color;
+          ctx.globalAlpha = fillAlpha;
+          ctx.beginPath();
+          ctx.moveTo(xOfIdx(0, pts.length), padT + ch);
+          for (let i = 0; i < pts.length; i++) {
+            ctx.lineTo(xOfIdx(i, pts.length), yOfVal(pts[i].y));
+          }
+          ctx.lineTo(xOfIdx(pts.length - 1, pts.length), padT + ch);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i++) {
+          const px = xOfIdx(i, pts.length);
+          const py = yOfVal(pts[i].y);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      if (sPts.length) drawSeries(sPts, opts.secondaryColor || "#22c55e", 0.13);
+      drawSeries(pPts, opts.primaryColor || "#38bdf8", sPts.length ? 0.0 : 0.14);
+
+      // X-axis endpoints
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
+      ctx.fillText("#" + basePts[0].x, padL, h - 5);
+      ctx.textAlign = "right";
+      ctx.fillText("#" + basePts[n - 1].x, padL + cw, h - 5);
+
+      // Time-Synced Multi-Chart Crosshair
+      if (syncRatio != null && n > 0) {
+        const idx = Math.max(0, Math.min(n - 1, Math.round(syncRatio * (n - 1))));
+        const cx = xOfIdx(idx, n);
+        ctx.save();
+        ctx.strokeStyle = "rgba(248, 250, 252, 0.45)";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, padT + ch);
+        ctx.stroke();
+        ctx.restore();
+
+        if (pPts.length) {
+          const pi = Math.min(pPts.length - 1, Math.round(syncRatio * (pPts.length - 1)));
+          ctx.fillStyle = opts.primaryColor || "#38bdf8";
+          ctx.beginPath();
+          ctx.arc(xOfIdx(pi, pPts.length), yOfVal(pPts[pi].y), 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (sPts.length) {
+          const si = Math.min(sPts.length - 1, Math.round(syncRatio * (sPts.length - 1)));
+          ctx.fillStyle = opts.secondaryColor || "#22c55e";
+          ctx.beginPath();
+          ctx.arc(xOfIdx(si, sPts.length), yOfVal(sPts[si].y), 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    canvas.onmousemove = function (ev) {
+      const basePts = pPts.length >= sPts.length ? pPts : sPts;
+      if (!basePts.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padL = 40, padR = 12;
+      const cw = Math.max(40, rect.width - padL - padR);
+      const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / cw));
+      syncRatio = rel;
+      redrawAllSynced();
+
+      const pi = pPts.length ? Math.min(pPts.length - 1, Math.round(rel * (pPts.length - 1))) : -1;
+      const si = sPts.length ? Math.min(sPts.length - 1, Math.round(rel * (sPts.length - 1))) : -1;
+      const pMeta = window.StudioTip.getMeta(opts.primaryKey);
+      let badge = "";
+      if (pi >= 0) badge = fmtNum(pPts[pi].y) + (pMeta.unit ? " " + pMeta.unit : "");
+      if (si >= 0 && opts.secondaryKey) {
+        const sMeta = window.StudioTip.getMeta(opts.secondaryKey);
+        badge += " | " + fmtNum(sPts[si].y) + (sMeta.unit ? " " + sMeta.unit : "");
+      }
+      const ys = pPts.map(x => x.y);
+      const stats = ys.length
+        ? "step=#" + pPts[pi].x + " · min=" + fmtNum(Math.min.apply(null, ys)) +
+          " · avg=" + fmtNum(ys.reduce((a, b) => a + b, 0) / ys.length) +
+          " · max=" + fmtNum(Math.max.apply(null, ys)) +
+          (si >= 0 && pi >= 0 && opts.shadeGapAbove != null ? " · 空洞=" + fmtNum(pPts[pi].y - sPts[si].y) + "%" : "")
+        : "";
+      window.StudioTip.showMetric(ev, opts.primaryKey, badge, stats);
+    };
+
+    canvas.onmouseleave = function () {
+      syncRatio = null;
+      redrawAllSynced();
+      window.StudioTip.hide();
+    };
+
+    REGISTRY.push({ paint: paint });
+    paint();
+  }
+
+  window.StudioCharts = {
+    clear: clearRegistry,
+    mount: mountChart,
+    redrawAll: redrawAllSynced
+  };
+})();
+
+
+/* Zero-Dependency MCP Apps (SEP-1865) postMessage Bridge + HTTP API Fallback */
+(function () {
+  const isIframe = (function () {
+    try { return window.self !== window.top; } catch (e) { return true; }
+  })();
+
+  let nextRpcId = 1;
+  const pending = {};
+  let mcpConnected = false;
+  let hostCapabilities = {};
+  let hostContext = {};
+  let onSnapshotCallback = null;
+
+  function applyHostStyles(ctx) {
+    if (!ctx) return;
+    hostContext = Object.assign({}, hostContext, ctx);
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      Object.keys(vars).forEach(function (k) {
+        if (vars[k]) document.documentElement.style.setProperty(k, vars[k]);
+      });
+    }
+  }
+
+  function postRpcRequest(method, params) {
+    return new Promise(function (resolve, reject) {
+      if (!isIframe) {
+        reject(new Error("not_in_iframe"));
+        return;
+      }
+      const id = nextRpcId++;
+      const timer = setTimeout(function () {
+        if (pending[id]) {
+          delete pending[id];
+          reject(new Error("mcp_rpc_timeout:" + method));
+        }
+      }, 4500);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      window.parent.postMessage({ jsonrpc: "2.0", id: id, method: method, params: params || {} }, "*");
+    });
+  }
+
+  function postRpcNotification(method, params) {
+    if (!isIframe) return;
+    window.parent.postMessage({ jsonrpc: "2.0", method: method, params: params || {} }, "*");
+  }
+
+  window.addEventListener("message", function (ev) {
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    // Response to our request
+    if (msg.id != null && pending[msg.id]) {
+      const entry = pending[msg.id];
+      clearTimeout(entry.timer);
+      delete pending[msg.id];
+      if (msg.error) entry.reject(msg.error);
+      else entry.resolve(msg.result);
+      return;
+    }
+
+    // Host requests (e.g. ping)
+    if (msg.id != null && msg.method === "ping") {
+      window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      return;
+    }
+
+    // Host notifications
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostStyles(msg.params);
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const sc = msg.params && msg.params.structuredContent;
+      if (sc && onSnapshotCallback) onSnapshotCallback(sc);
+    }
+  });
+
+  async function initMcpIfHosted(onSnap) {
+    onSnapshotCallback = onSnap;
+    if (!isIframe || window.STUDIO_LIVE_HTTP) return false;
+    try {
+      const res = await postRpcRequest("ui/initialize", {
+        protocolVersion: "2025-03-26",
+        appInfo: { name: "Colab Studio", version: "1.0.0" },
+        appCapabilities: {}
+      });
+      mcpConnected = true;
+      hostCapabilities = (res && res.hostCapabilities) || {};
+      if (res && res.hostContext) applyHostStyles(res.hostContext);
+      postRpcNotification("ui/notifications/initialized", {});
+      return true;
+    } catch (e) {
+      mcpConnected = false;
+      return false;
+    }
+  }
+
+  async function fetchSnapshot() {
+    if (mcpConnected) {
+      const res = await postRpcRequest("tools/call", { name: "app_get_snapshot", arguments: {} });
+      return (res && res.structuredContent) || null;
+    }
+    if (window.STUDIO_LIVE_HTTP) {
+      const r = await fetch("/api/status", { cache: "no-store" });
+      if (r.ok) return await r.json();
+    }
+    return null;
+  }
+
+  async function invokeAction(action, payload) {
+    if (mcpConnected) {
+      const res = await postRpcRequest("tools/call", {
+        name: "app_dispatch_action",
+        arguments: Object.assign({ action: action }, payload || {})
+      });
+      return (res && res.structuredContent) || null;
+    }
+    if (window.STUDIO_LIVE_HTTP) {
+      const r = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ action: action }, payload || {}))
+      });
+      if (r.ok) return await r.json();
+    }
+    return null;
+  }
+
+  async function askAgentToDiagnose(promptText) {
+    if (mcpConnected && hostCapabilities.updateModelContext) {
+      await postRpcRequest("ui/update-model-context", {
+        content: [{ type: "text", text: promptText }]
+      });
+      return "context_attached";
+    }
+    if (mcpConnected && hostCapabilities.message) {
+      await postRpcRequest("ui/message", {
+        role: "user",
+        content: { type: "text", text: promptText }
+      });
+      return "message_sent";
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(promptText);
+      return "copied";
+    }
+    return "fallback";
+  }
+
+  window.StudioBridge = {
+    init: initMcpIfHosted,
+    isMcp: function () { return mcpConnected; },
+    canMessageAgent: function () { return !!(mcpConnected && (hostCapabilities.updateModelContext || hostCapabilities.message)); },
+    fetchSnapshot: fetchSnapshot,
+    invokeAction: invokeAction,
+    askAgentToDiagnose: askAgentToDiagnose
+  };
+})();
+
+
+/* Main Dual-Mode UI Controller for Colab Studio (Aux Side-Pane + Full Observatory) */
+(function () {
+  const COLORS = ["#38bdf8", "#22c55e", "#f97316", "#a78bfa", "#f59e0b", "#ec4899", "#14b8a6", "#eab308"];
+  const esc = window.StudioTip.esc;
+
+  let SNAP = window.INITIAL_SNAPSHOT || {};
+  const enabledProfiles = new Set(SNAP.active_profiles || ["colab", "hardware"]);
+  const pinnedMetrics = new Set(SNAP.pinned_metrics || []);
+  let activeBottomTab = "events"; // events | logs | cost
+  let paused = false;
+  let countdown = window.STUDIO_REFRESH_S || 4;
+  let compactForced = window.innerWidth <= 560;
+
+  if (compactForced) document.body.classList.add("compact-mode");
+
+  function showToast(text) {
+    let el = document.getElementById("toast-banner");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "toast-banner";
+      el.style.cssText = "position:fixed;bottom:18px;right:18px;z-index:1300;background:#0f172a;color:#38bdf8;border:1px solid #38bdf8;padding:8px 14px;border-radius:9px;font-size:12px;box-shadow:0 10px 25px rgba(0,0,0,0.5)";
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.style.display = "block";
+    setTimeout(function () { el.style.display = "none"; }, 3200);
+  }
+
+  function applyIncomingSnapshot(nextSnap) {
+    if (!nextSnap || typeof nextSnap !== "object") return;
+    SNAP = nextSnap;
+    if (SNAP.auto_profile_mode && Array.isArray(SNAP.active_profiles)) {
+      SNAP.active_profiles.forEach(function (p) { enabledProfiles.add(p); });
+    }
+    renderAll();
+  }
+
+  function toggleCompactMode() {
+    compactForced = !document.body.classList.contains("compact-mode");
+    document.body.classList.toggle("compact-mode", compactForced);
+    document.getElementById("btn-layout").textContent = compactForced ? "⤢ 全屏工作台" : "◫ 紧凑边栏态";
+    setTimeout(window.StudioCharts.redrawAll, 30);
+  }
+
+  function toggleProfile(pid) {
+    if (enabledProfiles.has(pid) && enabledProfiles.size > 1) enabledProfiles.delete(pid);
+    else enabledProfiles.add(pid);
+    window.StudioBridge.invokeAction("configure_view", { profiles: Array.from(enabledProfiles) });
+    renderAll();
+  }
+
+  function togglePinnedMetric(mk) {
+    if (pinnedMetrics.has(mk)) pinnedMetrics.delete(mk);
+    else pinnedMetrics.add(mk);
+    window.StudioBridge.invokeAction("configure_view", { pinned_metrics: Array.from(pinnedMetrics) });
+    renderAll();
+  }
+
+  async function onToggleKeepAlive() {
+    const cur = (SNAP.keepalive && SNAP.keepalive.enabled) || false;
+    const next = await window.StudioBridge.invokeAction("toggle_keepalive", { enable: !cur });
+    if (next) applyIncomingSnapshot(next);
+    else {
+      SNAP.keepalive = Object.assign({}, SNAP.keepalive || {}, { enabled: !cur });
+      renderAll();
+    }
+    showToast(!cur ? "已开启 4 分钟双态无感保活" : "已暂停后台保活");
+  }
+
+  async function onDiagnoseAlert(idx) {
+    const al = (SNAP.diagnostics || [])[idx];
+    if (!al) return;
+    const g = SNAP.gpu || {};
+    const r = SNAP.runtime || {};
+    const prompt =
+      "[Colab Studio 异常诊断请求]\n" +
+      "- 诊断码: " + al.id + " (" + al.severity.toUpperCase() + ")\n" +
+      "- 现象: " + al.title + "\n" +
+      "- 详情: " + al.detail + "\n" +
+      "- 当前硬件: " + (g.actual_model || g.requested_tier || "未知") +
+      " | GPU Util=" + (g.gpu_util_pct ?? "—") + "%" +
+      " | MemBW=" + (g.mem_util_pct ?? "—") + "%" +
+      " | VRAM=" + (g.vram_used_gb ?? "—") + "/" + (g.vram_total_gb ?? "—") + "GB" +
+      " | Power=" + (g.power_w ?? "—") + "W (" + (g.power_tdp_pct ?? "—") + "% TDP)" +
+      " | Stage=" + (r.current_stage || r.status || "—") + "\n" +
+      "请结合我当前项目代码定位该瓶颈根因并给出具体参数/代码修改建议。";
+    const mode = await window.StudioBridge.askAgentToDiagnose(prompt);
+    if (mode === "context_attached") showToast("已将异常上下文挂载到你的下一条 Antigravity 对话胶囊！");
+    else if (mode === "message_sent") showToast("已发送诊断请求到当前 Antigravity 对话！");
+    else showToast("已复制结构化异常诊断上下文到剪贴板，可直接粘贴发给 Agent！");
+  }
+
+  async function submitSniperForm() {
+    const tiersRaw = document.getElementById("sn-tiers").value || "H100,G4,A100,L4,T4";
+    const minVram = parseFloat(document.getElementById("sn-vram").value || "0");
+    const interval = parseFloat(document.getElementById("sn-interval").value || "45");
+    const minCu = parseFloat(document.getElementById("sn-mincu").value || "50");
+    const dropOom = document.getElementById("sn-oom").checked;
+    const dryRun = document.getElementById("sn-dry").checked;
+    const candidates = tiersRaw.split(",").map(function (s) { return s.trim().toUpperCase(); }).filter(Boolean);
+
+    const next = await window.StudioBridge.invokeAction("start_sniper", {
+      candidates: candidates,
+      min_vram_gb: minVram,
+      poll_interval_s: interval,
+      min_cu_balance: minCu,
+      drop_on_oom: dropOom,
+      dry_run: dryRun
+    });
+    if (next) applyIncomingSnapshot(next);
+    showToast("Sniper 自动排队已启动: " + candidates.join(" -> "));
+  }
+
+  async function stopSniperNow(release) {
+    const next = await window.StudioBridge.invokeAction("stop_sniper", { release_session: !!release });
+    if (next) applyIncomingSnapshot(next);
+    showToast(release ? "已停止队列并释放 Colab 会话" : "已停止 Sniper 排队");
+  }
+
+  function renderProfileChips() {
+    const profs = (window.STUDIO_CATALOG && window.STUDIO_CATALOG.profiles) || {};
+    document.getElementById("profile-chips").innerHTML = Object.keys(profs).map(function (pid) {
+      const info = profs[pid];
+      const on = enabledProfiles.has(pid);
+      return (
+        '<span class="chip ' + (on ? "on" : "") + '" ' +
+        'onclick="StudioApp.toggleProfile(\'' + esc(pid) + '\')" ' +
+        'onmouseenter="StudioTip.showCustom(event,\'场景模块：' + esc(info.label) + '\',\'--profile ' + esc(pid) + '\',\'' + esc(info.description) + '\')" ' +
+        'onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        (on ? "✓ " : "") + esc(info.label) + "</span>"
+      );
+    }).join("");
+  }
+
+  function renderAlerts() {
+    const alerts = SNAP.diagnostics || [];
+    const btnLabel = window.StudioBridge.canMessageAgent() ? "🤖 让 Agent 分析" : "📋 复制诊断给 Agent";
+    document.getElementById("alerts-box").innerHTML = alerts.map(function (al, idx) {
+      const icon = al.severity === "critical" ? "🔴" : (al.severity === "warning" ? "🟡" : "🔵");
+      return (
+        '<div class="alert-card ' + esc(al.severity) + '">' +
+          "<div>" +
+            '<div class="alert-title">' + icon + " [" + esc(al.id) + "] " + esc(al.title) + "</div>" +
+            '<div class="alert-detail">' + esc(al.detail) + "</div>" +
+            '<div class="alert-action"><strong>建议动作：</strong>' + esc(al.action) + "</div>" +
+          "</div>" +
+          '<button class="primary" style="flex-shrink:0" onclick="StudioApp.diagnoseAlert(' + idx + ')">' + btnLabel + "</button>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderKpis() {
+    const g = SNAP.gpu || {};
+    const a = SNAP.account || {};
+    const r = SNAP.runtime || {};
+    const ka = SNAP.keepalive || {};
+
+    const stMap = {
+      ALLOCATED_RUNNING: ["g", "有卡 · 运行中"],
+      ALLOCATED_IDLE: ["b", "有卡 · 待命中"],
+      QUEUING: ["y", "无卡 · Sniper 排队"],
+      NO_GPU: ["n", "无卡 (CPU / 空闲)"],
+      STOPPED: ["n", "已安全释放"],
+      STALE_UNKNOWN: ["r", "心跳超时"],
+      ERROR_ABORTED: ["r", "异常中止"]
+    };
+    const pair = stMap[g.allocation_state] || ["n", g.allocation_state || "UNKNOWN"];
+    const vramStr = (g.vram_used_gb != null && g.vram_total_gb != null)
+      ? g.vram_used_gb + " / " + g.vram_total_gb + " GB (" + (g.vram_alloc_pct ?? "—") + "%)"
+      : (g.vram_total_gb != null ? g.vram_total_gb + " GB (标称)" : "—");
+    const cuStr = a.cu_balance != null ? Number(a.cu_balance).toFixed(2) + " CU" : "CU —";
+    const burnStr = a.cu_burn_rate_per_hr ? " (-" + Number(a.cu_burn_rate_per_hr).toFixed(2) + "/h" + (a.estimated_remaining_hours ? " · ~" + a.estimated_remaining_hours + "h" : "") + ")" : "";
+    const pct = r.progress_pct != null ? Number(r.progress_pct) : 0;
+    const etaStr = r.eta_s != null ? " · ETA " + Math.round(r.eta_s / 60) + "m" : "";
+    const kaMode = ka.enabled ? ("4m保活开启 · 空闲回收 " + (ka.idle_remaining_min ?? 90) + "m") : "保活未开启 (点击顶栏开启)";
+
+    document.getElementById("kpi-grid").innerHTML =
+      // KPI 1: Allocation
+      '<div class="card" onmouseenter="StudioTip.showCustom(event,\'1. 是否有卡 (GPU Allocation State)\',\'' + esc(g.allocation_state) + '\',\'绿灯=持有活跃 Colab GPU 会话；黄灯=Sniper 正在自动排队重试申请；灰灯=已安全释放确认 active=0；红灯=心跳超 240s 疑似卡死。\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        '<div class="card-hdr"><span class="title-hover">1. 是否有卡 <span class="qmark">?</span></span><span class="pill">' + esc(g.allocation_state) + "</span></div>" +
+        '<div class="kpi-val"><span class="dot ' + pair[0] + '"></span>' + esc(pair[1]) + "</div>" +
+        '<div class="kpi-sub">' + (g.session_name ? "Session: " + esc(g.session_name) : (g.alloc_round ? "排队第 " + g.alloc_round + "/" + g.alloc_max_rounds + " 轮 (" + esc(g.requested_tier || "GPU") + ")" : "活跃会话: " + (a.active_sessions ?? 0))) + "</div>" +
+      "</div>" +
+      // KPI 2: Card & Cost
+      '<div class="card" onmouseenter="StudioTip.showMetric(event,\'cu_balance\',\'' + esc(cuStr) + '\',\'套餐: ' + esc(a.tier || "UNKNOWN") + " | 显存: " + esc(vramStr) + '\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        '<div class="card-hdr"><span class="title-hover">2. 什么卡 & 算力账本 <span class="qmark">?</span></span><span class="pill">' + esc((a.tier && a.tier !== "UNKNOWN" ? a.tier + " · " : "") + cuStr) + "</span></div>" +
+        '<div class="kpi-val">' + esc(g.actual_model || g.requested_tier || "未分配显卡") + "</div>" +
+        '<div class="kpi-sub">VRAM: ' + esc(vramStr) + esc(burnStr) + "</div>" +
+      "</div>" +
+      // KPI 3: Pipeline & Progress
+      '<div class="card" onmouseenter="StudioTip.showCustom(event,\'3. 运行状态与阶段进度\',\'' + esc(r.status) + " (" + pct + '%)\',\'零侵入解析日志中的 Stage 流水线、step X/Y、epoch X/Y 与实时子任务进度并推算 ETA。\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        '<div class="card-hdr"><span class="title-hover">3. 运行状态 <span class="qmark">?</span></span><span class="pill">' + esc(r.status) + " · " + pct + "%" + esc(etaStr) + "</span></div>" +
+        '<div class="kpi-val" style="font-size:14.5px">' + esc(r.current_stage || r.status || "IDLE") + "</div>" +
+        '<div class="kpi-sub">' + esc(r.current_task || SNAP.command || "等待任务流...") + "</div>" +
+        '<div class="prog-track"><div class="prog-fill" style="width:' + Math.min(100, Math.max(0, pct)) + '%"></div></div>' +
+      "</div>" +
+      // KPI 4: Keep-Alive & Silicon Health
+      '<div class="card" onmouseenter="StudioTip.showCustom(event,\'4. 双态无感保活 & 硬件健康\',\'心跳 ' + esc(r.heartbeat_health) + '\',\'融合 cyscjl/agy-colab-panel 4 分钟双态保活机制（空闲核静默续命、繁忙核只读探测不打断训练），同时监控温控降频与 ECC 双比特坏卡错误。\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        '<div class="card-hdr"><span class="title-hover">4. 保活 & 硬件健康 <span class="qmark">?</span></span><span class="pill">' + esc(r.heartbeat_health || "UNKNOWN") + "</span></div>" +
+        '<div class="kpi-val" style="font-size:14.5px">' + (r.heartbeat_age_s != null ? r.heartbeat_age_s + "s 前心跳" : "等待首次心跳") +
+          (g.power_w != null ? " · " + g.power_w + "W" : "") + (g.temp_c != null ? " · " + g.temp_c + "°C" : "") + "</div>" +
+        '<div class="kpi-sub">' + esc(kaMode) + " · ECC:" + (g.ecc_dbe ?? 0) + "</div>" +
+      "</div>";
+  }
+
+  function renderHardwareSection() {
+    const sec = document.getElementById("sec-hardware");
+    if (!enabledProfiles.has("hardware")) {
+      sec.style.display = "none";
+      return;
+    }
+    sec.style.display = "block";
+    const hw = SNAP.hw_series || [];
+    const g = SNAP.gpu || {};
+
+    document.getElementById("hw-meta-pill").textContent = hw.length
+      ? hw.length + " 组硬件采样 · 鼠标划过任意曲线联动时间准星"
+      : "等待 __GPU_TELEMETRY__ 或 --probe-gpu 硬件采样";
+
+    const uPts = hw.filter(x => x.gpu_util_pct != null).map((x, i) => ({ x: x.idx || i + 1, y: Number(x.gpu_util_pct), ts: x.ts }));
+    const pPts = hw.filter(x => x.power_tdp_pct != null).map((x, i) => ({ x: x.idx || i + 1, y: Number(x.power_tdp_pct), ts: x.ts }));
+    const mPts = hw.filter(x => x.mem_util_pct != null).map((x, i) => ({ x: x.idx || i + 1, y: Number(x.mem_util_pct), ts: x.ts }));
+    const vPts = hw.filter(x => x.vram_alloc_pct != null).map((x, i) => ({ x: x.idx || i + 1, y: Number(x.vram_alloc_pct), ts: x.ts }));
+    const tPts = hw.filter(x => x.temp_c != null).map((x, i) => ({ x: x.idx || i + 1, y: Number(x.temp_c), ts: x.ts }));
+
+    const bubbleNow = (g.gpu_util_pct != null && g.power_tdp_pct != null)
+      ? Math.max(0, Math.round(g.gpu_util_pct - g.power_tdp_pct)) + "% 空洞"
+      : "—";
+
+    document.getElementById("hw-grid").innerHTML =
+      // Overlay Card 1: Compute Bubble (GPU Util % vs Power % TDP)
+      '<div class="card">' +
+        '<div class="card-hdr">' +
+          '<span class="title-hover" onmouseenter="StudioTip.showMetric(event,\'power_tdp_pct\',\'空洞: ' + esc(bubbleNow) + '\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">真假负载叠加图 (Util% vs Power TDP%) <span class="qmark">?</span></span>' +
+          '<span class="pill">' + (g.gpu_util_pct ?? "—") + "% / " + (g.power_tdp_pct ?? "—") + "% TDP</span>" +
+        "</div>" +
+        '<div class="legend-row">' +
+          '<span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>GPU Util %</span>' +
+          '<span class="legend-item"><span class="swatch" style="background:#22c55e"></span>Power / TDP %</span>' +
+          '<span class="legend-item"><span class="swatch" style="background:rgba(239,68,68,0.65);height:7px"></span>红色阴影=假忙算力空洞</span>' +
+        "</div>" +
+        '<canvas id="cv-hw-bubble" class="chart-canvas"></canvas>' +
+      "</div>" +
+      // Overlay Card 2: Memory Access BW % vs VRAM Allocated %
+      '<div class="card">' +
+        '<div class="card-hdr">' +
+          '<span class="title-hover" onmouseenter="StudioTip.showMetric(event,\'mem_util_pct\',\'MemBW: ' + (g.mem_util_pct ?? "—") + '%\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">访存带宽 BW% vs 显存容量 VRAM% <span class="qmark">?</span></span>' +
+          '<span class="pill">BW ' + (g.mem_util_pct ?? "—") + "% · VRAM " + (g.vram_alloc_pct ?? "—") + "%</span>" +
+        "</div>" +
+        '<div class="legend-row">' +
+          '<span class="legend-item"><span class="swatch" style="background:#a78bfa"></span>显存带宽 MemBW %</span>' +
+          '<span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>显存容量 VRAM %</span>' +
+        "</div>" +
+        '<canvas id="cv-hw-mem" class="chart-canvas"></canvas>' +
+      "</div>" +
+      // Card 3: Core Temperature & 82°C Thermal Wall
+      '<div class="card">' +
+        '<div class="card-hdr">' +
+          '<span class="title-hover" onmouseenter="StudioTip.showMetric(event,\'temp_c\',\'' + (g.temp_c ?? "—") + ' °C\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">核心温度 °C & 82°C 降频红线 <span class="qmark">?</span></span>' +
+          '<span class="pill">' + (g.temp_c ?? "—") + "°C · " + (g.sm_clock_mhz ?? "—") + " MHz</span>" +
+        "</div>" +
+        '<div class="legend-row">' +
+          '<span class="legend-item"><span class="swatch" style="background:#f97316"></span>Temp °C</span>' +
+          '<span class="legend-item"><span class="swatch" style="background:#ef4444"></span>82°C 温控降频阈值</span>' +
+        "</div>" +
+        '<canvas id="cv-hw-temp" class="chart-canvas"></canvas>' +
+      "</div>";
+
+    window.StudioCharts.mount({
+      canvasId: "cv-hw-bubble",
+      primaryKey: "gpu_util_pct",
+      primaryPts: uPts,
+      primaryColor: "#38bdf8",
+      secondaryKey: "power_tdp_pct",
+      secondaryPts: pPts,
+      secondaryColor: "#22c55e",
+      shadeGapAbove: 24,
+      fixedRange: [0, 105],
+      emptyText: "启用 --probe-gpu / demo 或输出 __GPU_TELEMETRY__ 查看真假负载空洞图"
+    });
+    window.StudioCharts.mount({
+      canvasId: "cv-hw-mem",
+      primaryKey: "mem_util_pct",
+      primaryPts: mPts,
+      primaryColor: "#a78bfa",
+      secondaryKey: "vram_alloc_pct",
+      secondaryPts: vPts,
+      secondaryColor: "#f59e0b",
+      fixedRange: [0, 105],
+      emptyText: "区分显存带宽瓶颈 (>80%) 与显存容量泄漏曲线"
+    });
+    window.StudioCharts.mount({
+      canvasId: "cv-hw-temp",
+      primaryKey: "temp_c",
+      primaryPts: tPts,
+      primaryColor: "#f97316",
+      fixedRange: [30, 95],
+      thresholdY: { value: 82, label: "82°C Thermal Wall", color: "rgba(239,68,68,0.8)" },
+      emptyText: "监控长时间满载热稳态与降频拐点"
+    });
+  }
+
+  function renderWorkloadMetricsSection() {
+    const metrics = SNAP.metrics || {};
+    const discovered = Object.keys(metrics);
+    const profs = (window.STUDIO_CATALOG && window.STUDIO_CATALOG.profiles) || {};
+
+    const candidateSet = new Set();
+    ["training", "inference", "rl"].forEach(function (pid) {
+      if (enabledProfiles.has(pid) && profs[pid]) {
+        (profs[pid].metrics || []).forEach(function (mk) { candidateSet.add(mk); });
+      }
+    });
+    discovered.forEach(function (mk) { candidateSet.add(mk); });
+    const candidates = Array.from(candidateSet);
+
+    let activeKeys = [];
+    if (pinnedMetrics.size > 0) {
+      activeKeys = Array.from(pinnedMetrics);
+    } else {
+      const withData = candidates.filter(function (k) { return metrics[k] && metrics[k].length > 0; });
+      activeKeys = (withData.length > 0 ? withData : candidates).slice(0, 6);
+    }
+
+    document.getElementById("metric-count-pill").textContent =
+      "已捕获 " + discovered.length + " 项曲线 · 当前展示 " + activeKeys.length + " 项 (点击胶囊自由增减)";
+
+    document.getElementById("metric-chips").innerHTML = candidates.map(function (mk) {
+      const pts = metrics[mk] || [];
+      const on = activeKeys.indexOf(mk) >= 0;
+      return (
+        '<span class="chip ' + (on ? "on" : "") + '" ' +
+        'onclick="StudioApp.toggleMetric(\'' + esc(mk) + '\')" ' +
+        'onmouseenter="StudioTip.showMetric(event,\'' + esc(mk) + '\',\'' + (pts.length ? pts[pts.length - 1].y : "无数据") + '\')" ' +
+        'onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+        esc(mk) + (pts.length ? " (" + pts.length + ")" : "") + "</span>"
+      );
+    }).join("");
+
+    document.getElementById("workload-grid").innerHTML = activeKeys.map(function (mk, idx) {
+      const m = window.StudioTip.getMeta(mk);
+      const pts = metrics[mk] || [];
+      const lastTxt = pts.length ? pts[pts.length - 1].y + (m.unit ? " " + m.unit : "") : "等待数据";
+      return (
+        '<div class="card">' +
+          '<div class="card-hdr">' +
+            '<span class="title-hover" onmouseenter="StudioTip.showMetric(event,\'' + esc(mk) + '\',\'最新: ' + esc(lastTxt) + '\')" onmousemove="StudioTip.move(event)" onmouseleave="StudioTip.hide()">' +
+              esc(m.title) + ' <span class="qmark">?</span>' +
+            "</span>" +
+            '<span class="pill">' + esc(lastTxt) + "</span>" +
+          "</div>" +
+          '<canvas id="cv-wk-' + idx + '" class="chart-canvas"></canvas>' +
+        "</div>"
+      );
+    }).join("");
+
+    activeKeys.forEach(function (mk, idx) {
+      window.StudioCharts.mount({
+        canvasId: "cv-wk-" + idx,
+        primaryKey: mk,
+        primaryPts: metrics[mk] || [],
+        primaryColor: COLORS[idx % COLORS.length],
+        emptyText: "日志输出 " + mk + "=... 或 __METRIC__ 后自动绘线"
+      });
+    });
+  }
+
+  function renderBottomTabs() {
+    document.getElementById("tab-events").className = activeBottomTab === "events" ? "primary" : "";
+    document.getElementById("tab-logs").className = activeBottomTab === "logs" ? "primary" : "";
+    document.getElementById("tab-cost").className = activeBottomTab === "cost" ? "primary" : "";
+
+    document.getElementById("pane-events").style.display = activeBottomTab === "events" ? "block" : "none";
+    document.getElementById("pane-logs").style.display = activeBottomTab === "logs" ? "block" : "none";
+    document.getElementById("pane-cost").style.display = activeBottomTab === "cost" ? "block" : "none";
+
+    if (activeBottomTab === "events") {
+      const evs = (SNAP.events || []).slice().reverse();
+      document.getElementById("events-tbody").innerHTML = evs.map(function (e) {
+        return "<tr><td style=\"font-family:var(--mono);white-space:nowrap;color:var(--fg-muted)\">" +
+          esc(e.ts || "") + "</td><td><span class=\"pill\">" + esc(e.kind) + "</span></td><td>" +
+          esc(e.message) + "</td></tr>";
+      }).join("") || '<tr><td colspan="3" style="color:var(--fg-muted)">暂无阶段或会话事件</td></tr>';
+    } else if (activeBottomTab === "logs") {
+      const q = (document.getElementById("log-filter").value || "").toLowerCase();
+      const lines = (SNAP.log_tail || []).filter(function (l) { return !q || l.toLowerCase().indexOf(q) >= 0; });
+      document.getElementById("log-box").textContent = lines.join("\n") || "(暂无实时日志流)";
+    } else if (activeBottomTab === "cost") {
+      const cuPts = SNAP.cu_series || [];
+      window.StudioCharts.mount({
+        canvasId: "cv-cu-cost",
+        primaryKey: "cu_balance",
+        primaryPts: cuPts,
+        primaryColor: "#22c55e",
+        emptyText: "检测到 Colab 计算单元余额后自动绘制 CU 消耗曲线"
+      });
+    }
+  }
+
+  function renderSniperDrawerStatus() {
+    const sn = SNAP.sniper || {};
+    const logs = (sn.recent_logs || []).map(function (x) { return "[" + (x.ts || "") + "] " + x.message; }).join("\n");
+    const box = document.getElementById("sniper-log-box");
+    if (box) box.textContent = logs || "Sniper 待命中 — 配置优先级队列后点击启动即可后台轮询抢卡。";
+    const badge = document.getElementById("sniper-state-pill");
+    if (badge) badge.textContent = "状态: " + (sn.state || "IDLE") + (sn.current_round ? " (Round " + sn.current_round + "/" + sn.max_rounds + ")" : "");
+  }
+
+  function renderAll() {
+    window.StudioCharts.clear();
+    document.getElementById("job-badge").textContent = (SNAP.job_name || "colab-studio") + " · " + (SNAP.updated_at || "");
+    const kaOn = SNAP.keepalive && SNAP.keepalive.enabled;
+    const kaBtn = document.getElementById("btn-keepalive");
+    kaBtn.textContent = kaOn ? "🟢 4m保活中" : "⏸ 开启保活";
+    kaBtn.className = kaOn ? "primary" : "";
+
+    renderProfileChips();
+    renderAlerts();
+    renderKpis();
+    renderHardwareSection();
+    renderWorkloadMetricsSection();
+    renderBottomTabs();
+    renderSniperDrawerStatus();
+  }
+
+  async function pollTick() {
+    const next = await window.StudioBridge.fetchSnapshot();
+    if (next) {
+      applyIncomingSnapshot(next);
+      countdown = window.STUDIO_REFRESH_S || 4;
+    }
+  }
+
+  window.StudioApp = {
+    toggleCompact: toggleCompactMode,
+    toggleProfile: toggleProfile,
+    toggleMetric: togglePinnedMetric,
+    toggleKeepAlive: onToggleKeepAlive,
+    diagnoseAlert: onDiagnoseAlert,
+    setBottomTab: function (t) { activeBottomTab = t; renderAll(); },
+    renderLogs: function () { if (activeBottomTab === "logs") renderBottomTabs(); },
+    openModal: function (id) { document.getElementById(id).classList.add("open"); },
+    closeModal: function (id) { document.getElementById(id).classList.remove("open"); },
+    submitSniper: submitSniperForm,
+    stopSniper: stopSniperNow,
+    refreshNow: pollTick,
+    togglePause: function () {
+      paused = !paused;
+      document.getElementById("btn-pause").textContent = paused ? "▶ 继续" : "⏸ 暂停";
+    }
+  };
+
+  window.addEventListener("resize", function () {
+    window.StudioCharts.redrawAll();
+  });
+
+  // Boot sequence: initialize MCP postMessage host if embedded, then start live polling
+  (async function boot() {
+    renderAll();
+    const isMcp = await window.StudioBridge.init(applyIncomingSnapshot);
+    const isLive = isMcp || !!window.STUDIO_LIVE_HTTP;
+    if (isMcp) {
+      await pollTick();
+    }
+    if (isLive) {
+      setInterval(function () {
+        if (paused) {
+          document.getElementById("refresh-label").textContent = "已暂停";
+          return;
+        }
+        countdown -= 1;
+        document.getElementById("refresh-label").textContent = countdown + "s 刷新";
+        if (countdown <= 0) pollTick();
+      }, 1000);
+    } else {
+      document.getElementById("refresh-label").textContent = "离线交互快照";
+      document.getElementById("btn-pause").style.display = "none";
+    }
+  })();
+})();
+</script>
+</body>
+</html>
