@@ -285,6 +285,23 @@ class StudioTelemetryHub:
             "auto_profile_mode": self._auto_profile_mode,
         }
 
+    def _clear_allocated_gpu_locked(self) -> None:
+        self._gpu["has_gpu"] = False
+        self._gpu["session_name"] = None
+        self._gpu["actual_model"] = None
+        self._gpu["vram_used_gb"] = None
+        self._gpu["vram_total_gb"] = None
+        self._gpu["vram_alloc_pct"] = None
+        self._gpu["gpu_util_pct"] = None
+        self._gpu["mem_util_pct"] = None
+        self._gpu["power_w"] = None
+        self._gpu["power_limit_w"] = None
+        self._gpu["power_tdp_pct"] = None
+        self._gpu["temp_c"] = None
+        self._gpu["sm_clock_mhz"] = None
+        self._gpu["throttle_reasons"] = None
+        self._gpu["ecc_dbe"] = 0
+
     def record_event(self, kind: str, message: str, ts: Optional[str] = None) -> None:
         with self._lock:
             self._events.append({"ts": ts or now_iso(), "kind": kind, "message": message[:220]})
@@ -420,12 +437,14 @@ class StudioTelemetryHub:
                 rnd, max_r = int(m_ar.group(1)), int(m_ar.group(2))
                 tier = (m_ar.group(3) or self._gpu.get("requested_tier") or "GPU").upper()
             with self._lock:
-                self._gpu["has_gpu"] = False
+                self._clear_allocated_gpu_locked()
                 self._gpu["allocation_state"] = "QUEUING"
                 self._gpu["requested_tier"] = tier
                 self._gpu["alloc_round"] = rnd
                 self._gpu["alloc_max_rounds"] = max_r
+                self._account["active_sessions"] = 0
                 self._runtime["current_task"] = f"排队申请 {tier} (第 {rnd}/{max_r} 轮)"
+            self.keepalive.bind_session(None)
 
         m_ok = _RE_ALLOC_OK.search(line)
         if m_ok:
@@ -453,10 +472,8 @@ class StudioTelemetryHub:
         if m_stop:
             sess = m_stop.group(2)
             with self._lock:
-                self._gpu["has_gpu"] = False
+                self._clear_allocated_gpu_locked()
                 self._gpu["allocation_state"] = "STOPPED"
-                if self._gpu.get("session_name") == sess:
-                    self._gpu["session_name"] = None
                 self._account["active_sessions"] = 0
             self.keepalive.bind_session(None)
             self.record_event("stopped", f"已释放会话 {sess}", ts=stamp)
@@ -593,6 +610,19 @@ class StudioTelemetryHub:
                         self._gpu["actual_model"] = self._gpu.get("actual_model") or spec.get("label")
                         self._gpu["vram_total_gb"] = self._gpu.get("vram_total_gb") or spec.get("vram_gb")
                     self.keepalive.bind_session(s0["name"], is_busy_fn=self._is_runtime_busy)
+                elif (
+                    acct.source == "colab_cli"
+                    and acct.active_sessions == 0
+                    and not acct.sessions
+                    and not self.probe_local_hw
+                ):
+                    if self._gpu.get("has_gpu") or self._gpu.get("session_name") or self._gpu.get("actual_model"):
+                        self._clear_allocated_gpu_locked()
+                        self.keepalive.bind_session(None)
+                    if self._gpu.get("alloc_round") is not None:
+                        self._gpu["allocation_state"] = "QUEUING"
+                    elif self._gpu.get("allocation_state") in ("ALLOCATED_RUNNING", "ALLOCATED_IDLE"):
+                        self._gpu["allocation_state"] = "NO_GPU"
             if acct.cu_balance is not None:
                 self.ingest_metric_point("cu_balance", acct.cu_balance)
 
@@ -730,11 +760,12 @@ def render_markdown_report(snap: Dict[str, Any]) -> str:
     if a.get("cu_burn_rate_per_hr"):
         cu_str += f" (-{a['cu_burn_rate_per_hr']:.2f}/hr)"
 
+    model_str = (g.get("actual_model") or g.get("requested_tier") or "未分配") if g.get("has_gpu") else "未分配"
     lines = [
         f"## ⚡ Colab Studio 实时状态 (`{snap.get('job_name')}`) · Profiles: `{','.join(snap.get('active_profiles', []))}`",
         "",
         f"- **1. 是否有卡**：**{state_str}** | Session：`{sess_str}` | 活跃会话：`{a.get('active_sessions', 0)}` | 4m 保活：`{'开启' if ka.get('enabled') else '待命'}` (空闲倒计时 `{ka.get('idle_remaining_min', 90.0)}m`)",
-        f"- **2. 什么卡**：`{g.get('actual_model') or g.get('requested_tier') or '未分配'}` (申请 `{g.get('requested_tier') or '—'}`) | 显存：`{vram_str}` | 硬件：`{hw_str}` | 套餐/余额：`{a.get('tier', 'UNKNOWN')} · {cu_str}`",
+        f"- **2. 什么卡**：`{model_str}` (申请 `{g.get('requested_tier') or '—'}`) | 显存：`{vram_str}` | 硬件：`{hw_str}` | 套餐/余额：`{a.get('tier', 'UNKNOWN')} · {cu_str}`",
         f"- **3. 运行状态**：`{r.get('status')}` | 阶段：`{r.get('current_stage') or '—'}` | 进度：`{r.get('progress_pct') if r.get('progress_pct') is not None else '—'}%` | 心跳：`{r.get('heartbeat_health')}`（`{r.get('heartbeat_age_s') if r.get('heartbeat_age_s') is not None else '—'}s` 前）| 异常计数：`{r.get('error_count', 0)}`",
     ]
     if r.get("current_task"):

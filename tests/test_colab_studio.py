@@ -445,6 +445,66 @@ class TestColabStudioEndToEnd(unittest.TestCase):
             rc = cli_main(["run", "--no-colab", "--no-web", "--log-dir", td, "--", "nonexistent_cmd_colab_studio_xyz"])
             self.assertEqual(rc, 127)
 
+    def test_11_empty_sessions_error_and_queuing_clears_stale_gpu(self) -> None:
+        from colab_studio.account import AccountSnapshot
+
+        # 1. Real `colab ls` / `colab sessions` error/empty lines must parse to 0 sessions (never `Session: colab`)
+        for raw_out in (
+            "[colab] Error: No active sessions found. Create one with 'colab new'.\n",
+            "[colab] No active sessions found.\n",
+            "Error: No active sessions found.\n",
+        ):
+            self.assertEqual(ColabAccountAdapter._parse_sessions_output(raw_out), [])
+
+        # Mixed output with header/warning and one real session must keep only the real session
+        mixed = (
+            "[colab] Warning: using cached credentials\n"
+            "[s2a-h100-32894] gpu-h100-s-abc123 | Hardware: H100 | Shape: Standard | Variant: GPU\n"
+        )
+        parsed_mixed = ColabAccountAdapter._parse_sessions_output(mixed)
+        self.assertEqual(len(parsed_mixed), 1)
+        self.assertEqual(parsed_mixed[0]["name"], "s2a-h100-32894")
+        self.assertEqual(parsed_mixed[0]["accelerator"], "H100")
+
+        # 2. Previous stage allocated A100, then Stage 1 enters H100 queuing with 0 active sessions
+        hub = StudioTelemetryHub(job_name="phase2-queue-regression", probe_colab=True)
+        hub.account_adapter.query_live = lambda timeout_s=15.0: AccountSnapshot(
+            tier="PRO+",
+            cu_balance=840.37,
+            active_sessions=0,
+            sessions=[],
+            eligible_gpus=["T4", "L4", "A100", "H100", "G4"],
+            source="colab_cli",
+        )
+        log_lines = [
+            "[audit-orch 2026-12-07 17:48:07] ================ Stage 6: LIBERO Multi-Task (task_id=1,2 on A100) ================",
+            "[audit-orch 2026-12-07 17:50:12] Allocated A100 session 's2a-a100-77889'",
+            '__GPU_TELEMETRY__ {"has_gpu":true,"actual_model":"NVIDIA A100-SXM4-40GB","vram_used_gb":14.5,"vram_total_gb":40.0,"gpu_util_pct":82,"power_w":210,"power_limit_w":400}',
+            "[audit-orch 2026-12-08 01:36:21] ================ Stage 1: H100 80GB Full Suite ================",
+            "[audit-orch 2026-12-08 04:28:14] [Phase2:H100] Alloc round 37/40 | balance=840.37 CU | active=0",
+            "[audit-orch 2026-12-08 04:28:14] $ colab new --gpu H100 -s s2a-h100-32894",
+            "[audit-orch 2026-12-08 04:31:27] H100 unavailable in round 37: /colab.research.google.com/ once in a browser to accept the Colab Terms of Service. Otherwise, capacity for this runtime may be temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`.",
+        ]
+        for ln in log_lines:
+            hub.feed_line(ln)
+
+        snap = hub.snapshot(force_colab=True)
+        self.assertFalse(snap["gpu"]["has_gpu"])
+        self.assertEqual(snap["gpu"]["allocation_state"], "QUEUING")
+        self.assertEqual(snap["gpu"]["requested_tier"], "H100")
+        self.assertIsNone(snap["gpu"]["actual_model"])
+        self.assertIsNone(snap["gpu"]["session_name"])
+        self.assertIsNone(snap["gpu"]["vram_total_gb"])
+        self.assertEqual(snap["gpu"]["alloc_round"], 37)
+        self.assertEqual(snap["gpu"]["alloc_max_rounds"], 40)
+        self.assertEqual(snap["account"]["active_sessions"], 0)
+
+        md = render_markdown_report(snap)
+        self.assertIn("QUEUING", md)
+        self.assertNotIn("ALLOCATED_RUNNING", md)
+        self.assertNotIn("NVIDIA A100-SXM4-40GB", md)
+        self.assertIn("`未分配` (申请 `H100`)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

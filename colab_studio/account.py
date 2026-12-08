@@ -261,11 +261,23 @@ class ColabAccountAdapter:
         sessions: List[Dict[str, Any]] = []
         for raw in stdout.splitlines():
             ln = raw.strip()
-            if not ln or ln.lower().startswith(("no active", "name", "---", "session")):
+            low = ln.lower()
+            if (
+                not ln
+                or low.startswith((
+                    "no active", "no sessions", "name", "---", "===",
+                    "session", "[colab]", "error:", "warning:", "usage:",
+                ))
+                or "no active sessions" in low
+                or "no sessions found" in low
+                or "error:" in low
+            ):
                 continue
             parts = ln.split()
             if parts:
                 sess_name = parts[0].strip("[]")
+                if not sess_name or sess_name.lower() in ("colab", "error", "warning"):
+                    continue
                 gpu_guess = None
                 for tier in ("H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1"):
                     if tier in ln.upper():
