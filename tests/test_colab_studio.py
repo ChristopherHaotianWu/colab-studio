@@ -39,7 +39,10 @@ class TestColabStudioEndToEnd(unittest.TestCase):
         self._reg_tmpdir = tempfile.TemporaryDirectory()
         self._reg_patch = unittest.mock.patch.dict(
             os.environ,
-            {"COLAB_STUDIO_REGISTRY": str(Path(self._reg_tmpdir.name) / "jobs.json")},
+            {
+                "COLAB_STUDIO_REGISTRY": str(Path(self._reg_tmpdir.name) / "jobs.json"),
+                "COLAB_STUDIO_LEDGER": str(Path(self._reg_tmpdir.name) / "allocation_history.jsonl"),
+            },
         )
         self._reg_patch.start()
 
@@ -807,6 +810,258 @@ class TestColabStudioEndToEnd(unittest.TestCase):
                     })
                     self.assertTrue(res_miss["result"].get("isError"))
                     self.assertIn("nonexistent_xyz_999", res_miss["result"]["content"][0]["text"])
+
+
+class TestLedgerAndAnalytics(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._root = Path(self._tmpdir.name)
+        self._ledger = self._root / "allocation_history.jsonl"
+        self._env_patch = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "COLAB_STUDIO_REGISTRY": str(self._root / "jobs.json"),
+                "COLAB_STUDIO_LEDGER": str(self._ledger),
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+
+    def test_01_schema_validation_corrupt_tolerance_and_concurrent_writes(self) -> None:
+        from colab_studio.ledger import (
+            LEDGER_SCHEMA_VERSION,
+            build_allocation_event,
+            default_ledger_path,
+            read_ledger,
+            record_allocation_event,
+        )
+
+        self.assertEqual(default_ledger_path(), self._ledger)
+
+        # Invalid enum / timezone checks
+        with self.assertRaises(ValueError):
+            build_allocation_event(requested_tier="G4", outcome="bad_outcome")
+        with self.assertRaises(ValueError):
+            build_allocation_event(requested_tier="G4", outcome="success", strategy="invalid_strat")
+        with self.assertRaises(ValueError):
+            build_allocation_event(requested_tier="G4", outcome="success", source="invalid_src")
+
+        # Seed corrupt lines (blank, truncated JSON, non-dict JSON, naive ts_utc)
+        self._ledger.write_text(
+            "\n"
+            "{truncated json\n"
+            "[1, 2, 3]\n"
+            '{"schema_version":1,"event_id":"aaaaaaaaaaaaaaaaaaaaaaaa","ts_utc":"2026-12-08T05:00:00"}\n',
+            encoding="utf-8",
+        )
+
+        # Concurrent multi-thread writes in the exact same second must all persist with unique event_ids
+        errors = []
+
+        def _worker(idx: int) -> None:
+            try:
+                record_allocation_event(
+                    requested_tier="G4",
+                    allocated_tier="G4" if idx % 2 == 0 else None,
+                    outcome="success" if idx % 2 == 0 else "unavailable",
+                    source="sniper",
+                    strategy="conservative",
+                    ts_utc="2026-12-08T09:45:43Z",
+                    duration_sec=12.5,
+                    round_num=idx + 1,
+                    session_id=f"sess-{idx}",
+                    note=f"worker-{idx}",
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+
+        recs, corrupt = read_ledger()
+        self.assertEqual(corrupt, 3)  # truncated, list, naive ts_utc (blank ignored)
+        self.assertEqual(len(recs), 12)
+        eids = {r["event_id"] for r in recs}
+        self.assertEqual(len(eids), 12)
+
+        required_keys = {
+            "schema_version", "event_id", "ts_utc", "source", "strategy",
+            "requested_tier", "allocated_tier", "allocated_vram_gb", "outcome",
+            "duration_sec", "round", "session_id", "note",
+        }
+        for r in recs:
+            self.assertEqual(set(r.keys()), required_keys)
+            self.assertEqual(r["schema_version"], LEDGER_SCHEMA_VERSION)
+            self.assertEqual(len(r["event_id"]), 24)
+            self.assertTrue(r["ts_utc"].endswith("Z"))
+            if r["outcome"] == "success":
+                self.assertEqual(r["allocated_tier"], "G4")
+                self.assertEqual(r["allocated_vram_gb"], 96.0)
+            else:
+                self.assertIsNone(r["allocated_tier"])
+                self.assertIsNone(r["allocated_vram_gb"])
+
+    def test_02_import_log_idempotent_dedup_and_source_tz(self) -> None:
+        from colab_studio.ledger import import_log_file, read_ledger
+
+        log_file = self._root / "orchestrator_phase2_upgrade.log"
+        initial_lines = [
+            "[audit-orch 2026-12-07 05:08:09] [Phase2:H100] Alloc round 1/40 | balance=940.65 CU | active=0",
+            "[audit-orch 2026-12-07 05:08:09] $ colab new --gpu H100 -s s2a-h100-48889",
+            "[audit-orch 2026-12-07 05:11:23] H100 unavailable in round 1: capacity temporarily unavailable",
+            "[audit-orch 2026-12-07 05:12:55] [Phase2:G4] Alloc round 2/40 | balance=940.65 CU | active=0",
+            "[audit-orch 2026-12-07 05:12:55] $ colab new --gpu G4 -s s2a-g4-49175",
+            "[audit-orch 2026-12-07 05:13:10] G4 unavailable in round 2: HTTP 429 Too Many Requests",
+            "[audit-orch 2026-12-07 11:14:38] [Phase2:G4] Alloc round 38/40 | balance=940.65 CU | active=0",
+            "[audit-orch 2026-12-07 11:14:38] $ colab new --gpu G4 -s s2a-g4-up-70878",
+            "[audit-orch 2026-12-07 11:16:13] Allocated G4 session 's2a-g4-up-70878' successfully.",
+        ]
+        log_file.write_text("\n".join(initial_lines) + "\n", encoding="utf-8")
+
+        # Import #1 with explicit source_tz=America/Los_Angeles (PST = UTC-8 in Dec)
+        r1 = import_log_file(log_file, source_tz="America/Los_Angeles")
+        self.assertEqual(r1["parsed"], 3)
+        self.assertEqual(r1["written"], 3)
+        self.assertEqual(r1["skipped_duplicate"], 0)
+
+        recs, _ = read_ledger()
+        self.assertEqual(len(recs), 3)
+        # 2026-12-07 05:11:23 PST -> 2026-12-07T13:11:23Z
+        self.assertEqual(recs[0]["ts_utc"], "2026-12-07T13:11:23Z")
+        self.assertEqual(recs[0]["requested_tier"], "H100")
+        self.assertEqual(recs[0]["outcome"], "unavailable")
+        self.assertEqual(recs[0]["duration_sec"], 194.0)
+        self.assertEqual(recs[0]["session_id"], "s2a-h100-48889")
+        self.assertEqual(recs[0]["round"], 1)
+
+        self.assertEqual(recs[1]["outcome"], "rate_limited_429")
+        self.assertEqual(recs[1]["duration_sec"], 15.0)
+
+        self.assertEqual(recs[2]["ts_utc"], "2026-12-07T19:16:13Z")
+        self.assertEqual(recs[2]["outcome"], "success")
+        self.assertEqual(recs[2]["allocated_tier"], "G4")
+        self.assertEqual(recs[2]["allocated_vram_gb"], 96.0)
+        self.assertEqual(recs[2]["duration_sec"], 95.0)
+        self.assertEqual(recs[2]["round"], 38)
+
+        # Import #2 (exact same file -> 0 written, 3 skipped)
+        r2 = import_log_file(log_file, source_tz="America/Los_Angeles")
+        self.assertEqual(r2["parsed"], 3)
+        self.assertEqual(r2["written"], 0)
+        self.assertEqual(r2["skipped_duplicate"], 3)
+
+        # Append one new event with explicit UTC offset -> Import #3 writes only the 1 new record
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write("[audit-orch 2026-12-08T01:00:00+08:00] Allocated A100 session 's2a-a100-99999' successfully.\n")
+        r3 = import_log_file(log_file, source_tz="America/Los_Angeles")
+        self.assertEqual(r3["parsed"], 4)
+        self.assertEqual(r3["written"], 1)
+        self.assertEqual(r3["skipped_duplicate"], 3)
+
+        recs_after, _ = read_ledger()
+        self.assertEqual(len(recs_after), 4)
+        # Explicit +08:00 must NOT be overwritten by --source-tz America/Los_Angeles
+        self.assertEqual(recs_after[-1]["ts_utc"], "2026-12-07T17:00:00Z")
+
+        # Invalid source_tz must raise ValueError
+        with self.assertRaises(ValueError):
+            import_log_file(log_file, source_tz="Mars/Olympus")
+
+    def test_03_analytics_dst_cold_start_low_sample_and_regimes(self) -> None:
+        import datetime as _dt
+        from colab_studio.ledger import (
+            analyze_allocation_history,
+            record_allocation_event,
+            render_analytics_markdown,
+        )
+
+        # 1. Cold start on empty ledger (zero division safety)
+        empty = analyze_allocation_history(timezone_name="America/New_York", min_samples=3)
+        self.assertEqual(empty["summary"]["attempts"], 0)
+        self.assertIsNone(empty["summary"]["success_rate_pct"])
+        self.assertEqual(empty["recommended_windows"], [])
+        self.assertIsNotNone(empty["cold_start_note"])
+        self.assertEqual(empty["current_hour_advice"]["regime"], "insufficient_data")
+
+        # Invalid timezone raises ValueError
+        with self.assertRaises(ValueError):
+            analyze_allocation_history(timezone_name="Mars/Olympus")
+
+        # 2. Seed records testing DST (EST winter UTC-5 vs EDT summer UTC-4), weekday vs weekend,
+        #    low-sample protection (1/1 = 100% at NY 06:00 must NOT be recommended when min_samples=3),
+        #    and golden window (3/4 = 75% at NY 03:00).
+        seed = [
+            # NY 03:00 EST (Mon 2026-01-05 08:00Z) - 3 success + 1 unavailable -> 75% golden
+            ("2026-01-05T08:05:00Z", "G4", "success", "conservative", 40.0),
+            ("2026-01-06T08:10:00Z", "G4", "success", "time_aware", 35.0),
+            ("2026-07-06T07:15:00Z", "G4", "success", "time_aware", 30.0),  # EDT UTC-4 -> also NY 03:15!
+            ("2026-01-07T08:20:00Z", "G4", "unavailable", "conservative", 180.0),
+            # NY 06:00 EST (Sat 2026-01-10 11:00Z) - only 1 attempt, 100% -> must be filtered out by min_samples=3
+            ("2026-01-10T11:05:00Z", "G4", "success", "hedged_burst", 20.0),
+            # NY 14:00 EST (Sat 2026-01-10 19:00Z) - 3 attempts, 2 rate_limited_429 -> 66.7% 429 avoid/rate_limited
+            ("2026-01-10T19:05:00Z", "G4", "rate_limited_429", "hedged_burst", 5.0),
+            ("2026-01-10T19:10:00Z", "G4", "rate_limited_429", "hedged_burst", 5.0),
+            ("2026-01-10T19:15:00Z", "G4", "unavailable", "conservative", 180.0),
+            # Another tier H100 (should be excluded when filtering tier="G4")
+            ("2026-01-05T08:30:00Z", "H100", "unavailable", "strict_target", 190.0),
+        ]
+        for ts, tier, out, strat, dur in seed:
+            record_allocation_event(
+                requested_tier=tier,
+                allocated_tier=tier if out == "success" else None,
+                outcome=out,
+                source="sniper",
+                strategy=strat,
+                ts_utc=ts,
+                duration_sec=dur,
+            )
+
+        rep = analyze_allocation_history(
+            timezone_name="America/New_York",
+            tier="G4",
+            min_samples=3,
+            now_utc=_dt.datetime(2026, 1, 8, 8, 30, tzinfo=_dt.timezone.utc),  # NY 03:30 EST
+        )
+        self.assertEqual(rep["summary"]["attempts"], 8)
+        self.assertEqual(rep["summary"]["success"], 4)
+        self.assertEqual(rep["summary"]["success_rate_pct"], 50.0)
+        # Only NY 03:00 (4 samples, including summer EDT record!) qualifies as recommended window; 06:00 (1 sample) does NOT
+        self.assertEqual([w["hour"] for w in rep["recommended_windows"]], [3])
+        self.assertEqual(rep["recommended_windows"][0]["attempts"], 4)
+        self.assertEqual(rep["recommended_windows"][0]["success_rate_pct"], 75.0)
+        self.assertEqual(rep["hourly"][6]["sufficient_samples"], False)
+        self.assertEqual(rep["hourly"][6]["confidence"], "low")
+        # Weekday (4 attempts, 75%) vs Weekend (4 attempts, 25%)
+        self.assertEqual(rep["weekday_vs_weekend"]["weekday"]["attempts"], 4)
+        self.assertEqual(rep["weekday_vs_weekend"]["weekday"]["success_rate_pct"], 75.0)
+        self.assertEqual(rep["weekday_vs_weekend"]["weekend"]["attempts"], 4)
+        self.assertEqual(rep["weekday_vs_weekend"]["weekend"]["success_rate_pct"], 25.0)
+        # Current hour advice at NY 03:30 -> golden (35s)
+        self.assertEqual(rep["current_hour_advice"]["regime"], "golden")
+        self.assertEqual(rep["current_hour_advice"]["recommended_poll_interval_s"], 35.0)
+
+        # At NY 14:30 EST -> rate_limited regime
+        rep_rl = analyze_allocation_history(
+            timezone_name="America/New_York",
+            tier="G4",
+            min_samples=3,
+            now_utc=_dt.datetime(2026, 1, 8, 19, 30, tzinfo=_dt.timezone.utc),
+        )
+        self.assertEqual(rep_rl["current_hour_advice"]["regime"], "rate_limited")
+        self.assertGreaterEqual(rep_rl["current_hour_advice"]["recommended_poll_interval_s"], 180.0)
+
+        md = render_analytics_markdown(rep)
+        self.assertIn("America/New_York", md)
+        self.assertIn("03:00", md)
+        self.assertIn("工作日 vs 周末", md)
+        self.assertIn("按策略对比", md)
 
 
 if __name__ == "__main__":
