@@ -1,59 +1,76 @@
-# ⚡ Colab Studio（通用 Colab 算力调度、无感保活与深度遥测诊断台）
+# Colab Studio
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20%7C%20零第三方依赖-blue.svg)](./pyproject.toml)
-[![Antigravity Plugin & MCP App](https://img.shields.io/badge/Antigravity-原生插件%20%2B%20MCP%20App-purple.svg)](./plugin.json)
-[![Inspired by cyscjl/agy-colab-panel](https://img.shields.io/badge/致谢与引用-cyscjl%2Fagy--colab--panel-orange.svg)](https://github.com/cyscjl/agy-colab-panel)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](./pyproject.toml)
+[![Antigravity Plugin & MCP App](https://img.shields.io/badge/Antigravity-Plugin%20%2B%20MCP%20App-purple.svg)](./plugin.json)
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-> **消除远程 GPU 与 Colab 实验“黑盒运行”的一体化开源工作台。**  
-> 既能作为 **Google Antigravity 原生插件**（右侧紧凑边栏 `Aux Pane` + 左侧全屏工作台 `Global View` + MCP Server & Skill），又能作为**零第三方依赖的通用 CLI / 本地 Web 看板 (`:8765`) / 单文件便携脚本**，在任意深度学习训练、LLM/vLLM 推理、VLA 具身控制或强化学习（PPO / GRPO / Isaac Lab）项目中零代码即插即用。
+通过 CLI、本地 Web 看板或 Google Antigravity 插件查看 Google Colab 会话、投递 GPU 任务，并分析训练或推理工作负载。
 
----
+Colab Studio 基于 Python 3.9+，无第三方运行时依赖。Web UI 自包含，不加载外部 CDN。
 
-## 🙏 开源致谢与演进关系（Citing `cyscjl/agy-colab-panel`）
+## 功能
 
-本项目在架构立意与生态桥接协议上明确致谢并引用社区优秀开源插件 **[`cyscjl/agy-colab-panel`](https://github.com/cyscjl/agy-colab-panel)**（作者：**[@cyscjl](https://github.com/cyscjl)**，详见 [`NOTICE`](./NOTICE)）。
+- **会话状态：**查看套餐等级、计算单元（CU）余额、GPU 分配和会话状态。空闲与繁忙内核采用不同的保活检查，GPU 排队支持重试与退避。
+- **任务编排：**配置按顺序回退的卡型列表、各卡型对应的 CLI 参数与环境配置、CU 余额下限，以及 `--drop-on-oom` 重试。任务可在远端 VM 后台运行。
+- **硬件遥测：**结合会话检查采集 `nvidia-smi` 数据，查看 GPU 利用率、显存带宽与容量、功耗、温度、SM 时钟、降频原因、ECC 错误和 CU 消耗速率。
+- **工作负载指标：**内置 `colab`、`hardware`、`training`、`inference` 和 `rl` 五种配置，提供 31+ 项指标定义，并可从已有日志中自动提取指标。
+- **规则诊断：**识别高 GPU 利用率与低功耗并存、显存带宽饱和、显存持续增长、硬件降频、ECC 错误和强化学习策略坍缩等模式。
+- **看板与 Agent 集成：**提供紧凑与全屏视图、多图同步十字准星和指标说明，并集成 MCP 工具与 Antigravity Skill。异常卡片可将上下文交给 Agent 进一步分析。
 
-- **致敬与协议兼容底座（源自 `agy-colab-panel` 理念）**：
-  1. 在 Antigravity 侧边栏直观呈现 Google Colab 套餐等级（`FREE/PRO/PRO+`）、剩余计算单元（CU）与会话生命周期；
-  2. **4 分钟双态无感保活（Dual-State Keep-Alive）**：区分空闲内核（静默刷新活跃时间、不写执行历史）与繁忙内核（安全 `kernel_info_request` 探针、绝不打断训练），防止 90 分钟空闲断连；
-  3. **Sniper 自动排队抢卡与环境自适应代理回退**，并在本地数据层**双向兼容 `bridge.json`**，方便 `agy-colab-panel` 用户平滑迁移或并存联动。
-- **`colab-studio` 全新构建的通用能力层**：
-  1. **跨档位显存容错编排器（Multi-Tier Resilient Orchestrator）**：支持 `H100 -> G4 -> A100 -> L4 -> T4` 优先级降级、按卡型自动注入专属 Batch/Compile 参数 Profile、**`--drop-on-oom` 遇显存墙自动剔除小卡升档重试**、CU 余额保护红线、远端防断连后台执行与 `finally` 零泄漏销毁；
-  2. **9 维硬件顺风车探针 + 5 大场景 31+ 指标知识库**：零额外 CU 开销采集 `GPU Util`、`显存带宽 MemBW %`、`显存容量 VRAM %`、`Power W & TDP %`、`Temp`、`SM Clock`、`降频原因`、`ECC DBE`，内置 `colab / hardware / training / inference / rl` 模块目录供人类与 AI Agent 按需自由勾选；
-  3. **“真忙 vs 假忙”跨指标自动诊断引擎**：自动识破「高利用率+低功耗假忙」「访存带宽瓶颈」「显存慢性泄漏」「温控降频」「ECC 坏卡」与「RL 高负载策略坍缩空转」；
-  4. **零外部 CDN 双形态前端 + 双层 Hover 指标教学卡**：提供**算力空洞双线叠加图（`GPU Util %` vs `Power % TDP`）**、**多图时间轴同步十字准星**，鼠标悬停任意卡片/标题/曲线点即可查看该指标的**工程价值、健康形态与调参排障指南**。
+## 快速开始
 
----
+### 环境要求
 
-## 🚀 30 秒快速上手
+- Python 3.9 或更高版本。
+- 操作真实会话或任务需要 Colab 账号，部分 CLI 工作流还需要 `colab` CLI。
+- 实时 GPU 硬件遥测需要 NVIDIA GPU 和 `nvidia-smi`。
 
-### 1. 无卡一键体验实时仿真诊断流（推荐先看效果！）
-无需连接 Colab 账号或本地 GPU，1 行命令启动内置的多阶段仿真流（包含排队抢卡、T4 OOM 自动升档 A100、高利用低功耗“假忙”告警、访存受限与 RL 策略熵坍缩实时曲线）：
+内置演示和本地日志分析不需要 GPU 或 Colab 账号。
+
+### 克隆仓库并运行演示
 
 ```bash
+git clone https://github.com/ChristopherHaotianWu/colab-studio.git
+cd colab-studio
 python3 -m colab_studio.cli demo --port 8765
 ```
-浏览器打开 `http://127.0.0.1:8765` 即可体验侧边栏紧凑态/全屏工作台切换、多图联动十字准星与全部 Hover 指标教学浮窗。
 
-### 2. 在任意项目中零代码包装命令运行
+打开 <http://127.0.0.1:8765>。演示会回放模拟的 GPU 排队、OOM 后回退、低功耗 GPU 活动、访存受限解码和强化学习策略坍缩等场景。
+
+### 安装 CLI 并监控训练命令
+
+在仓库根目录执行：
+
 ```bash
-pip install -e .
-
-# 包装任意训练脚本，自动捕获日志指标并开启 :8765 实时看板
+python3 -m pip install -e .
 colab-studio run --profile hardware,training --port 8765 -- python3 train.py --epochs 10
-
-# 零侵入挂载正在后台运行的日志 + 活跃 Colab 会话
-colab-studio serve --log path/to/run.log --profile auto --probe-gpu --port 8765
-
-# 终端实时 ASCII 火花线盯盘 / Agent 单次结构化快照
-colab-studio watch --log path/to/run.log --interval 8
-colab-studio once  --log path/to/run.log --format markdown
 ```
 
-### 3. 跨卡容错投递任务（支持 `--drop-on-oom` 自动升档）
+该命令会包装现有脚本，从输出中收集指标，并在 <http://127.0.0.1:8765> 启动看板。
+
+查看可用的指标定义：
+
+```bash
+colab-studio catalog
+```
+
+### 读取已有日志
+
+```bash
+# 从已有日志启动看板，并按需探测本地 GPU 硬件。
+colab-studio serve --log path/to/run.log --profile auto --probe-gpu --port 8765
+
+# 在终端持续查看指标。
+colab-studio watch --log path/to/run.log --interval 8
+
+# 输出一次结构化快照。
+colab-studio once --log path/to/run.log --format markdown
+```
+
+### 投递支持卡型回退的任务
+
 ```bash
 colab-studio submit \
   --accelerators H100,G4,A100,L4,T4 \
@@ -65,22 +82,78 @@ colab-studio submit \
   -- python3 train.py
 ```
 
-### 4. 一键打包为单文件零依赖脚本（随手拷到任意服务器 / Colab VM）
+此示例配置了卡型优先级、显存要求、OOM 回退、CU 余额下限，以及不同卡型对应的训练参数。
+
+### 生成单文件脚本
+
 ```bash
 colab-studio bundle --output dist/colab_studio_single.py
 python3 dist/colab_studio_single.py catalog
 ```
 
-### 5. 挂载为 Google Antigravity 原生插件
+生成的脚本可复制到服务器或 Colab VM，无需安装整个软件包。
+
+## Antigravity 集成
+
+在仓库根目录执行以下命令，将当前目录链接到 Antigravity 插件目录：
+
 ```bash
-ln -s /Users/haotianwu/Downloads/colab-studio ~/.gemini/config/plugins/colab-studio
+ln -s "$(pwd)" ~/.gemini/config/plugins/colab-studio
 ```
-在 Antigravity `Customizations` 页面开启 `colab-studio` 后：
-- 可在右侧边栏 `+` 菜单直接打开 **Colab Studio** 紧凑监控栏，或在左侧主导航打开全屏诊断工作台；
-- Agent 自动获得 `colab-studio` MCP 工具集与 Skill，支持自然语言查余额、启停 Sniper 抢卡與 4m 保活、自动按训练/推理/RL 任务配置监控项，并支持面板一键 **`[🤖 让 Agent 分析此异常]`**。
 
----
+在 Antigravity 的 **Customizations** 中启用 `colab-studio`，然后可以：
 
-## 📜 开源协议
+- 从右侧边栏打开 Colab Studio，或使用全屏视图。
+- 让 Agent 查看 GPU 状态和 CU 余额、配置监控指标，或分析异常。
+- 通过同一集成使用随项目提供的 MCP 工具和 Skill。
 
-本项目基于 [MIT License](./LICENSE) 开源，并在 [`NOTICE`](./NOTICE) 与前端界面中显式致谢引用 [`cyscjl/agy-colab-panel`](https://github.com/cyscjl/agy-colab-panel)。
+## 指标与诊断
+
+Agent 和其他工具可以读取 JSON 格式的指标目录：
+
+```bash
+colab-studio catalog --format json
+```
+
+对应的 MCP 工具为 `get_metric_catalog`。看板提供多图同步十字准星，并说明指标含义、常见的健康形态，以及需要检查的配置或系统状态。
+
+心跳状态分为 `LIVE`（90 秒以内）、`LAGGING`（240 秒以内）和 `STALE`（超过 240 秒）。
+
+| 规则 | 触发条件 | 含义与排查建议 |
+| :--- | :--- | :--- |
+| `ECC_DBE_CRITICAL` | `ecc_dbe > 0` | 无法纠正的 HBM 双比特错误。更换运行时并检查硬件。 |
+| `FAKE_BUSY_LOW_POWER` | `GPU Util >= 85%` 且 `Power < 55% TDP` | GPU 活跃但功耗偏低。检查 DataLoader 或 I/O 等待、过小的 kernel 和 NCCL 等待。 |
+| `MEMORY_BOUND` | `Mem Access BW >= 80%` 且 `Power < 65% TDP` | 显存带宽接近饱和。检查 batch size、kernel 融合和量化方案。 |
+| `VRAM_LEAK_SUSPECT` | 显存在连续 6 个以上采集窗口中增长 | 显存持续增长。检查是否保留了计算图或其他对象引用。 |
+| `THERMAL_OR_THROTTLE` | `Temp >= 82°C` 或硬件降频位已触发 | 温度过高或正在降频。检查 SM 时钟、散热和功耗限制。 |
+| `GRAD_NORM_SPIKE` | `grad_norm > 10×` 滚动中位数 | 梯度范数突增。检查学习率调度、梯度裁剪和近期批次。 |
+| `RL_POLICY_COLLAPSE` | 高 GPU 功耗，同时 `approx_kl > 0.05` 或熵下降 `> 85%` | 可能发生策略坍缩。检查策略学习率、裁剪范围和熵奖励。 |
+| `KV_CACHE_SATURATED` | `kv_cache_pct >= 92%` | 推理服务的 KV 池接近上限。检查 `max_num_seqs` 和 KV Cache 量化。 |
+| `HEARTBEAT_STALE` | `heartbeat_age_s > 240s` | 检查是否出现死锁、进程挂起或远程会话断开。 |
+
+## 适用范围与限制
+
+- 诊断规则属于启发式判断，应作为排查起点，而不是对工作负载的最终结论。
+- 保活检查不会增加算力配额，也无法保证 Colab 始终保留会话。
+- Colab Studio 按单账号使用设计，不轮换账号或凭据，也不尝试绕过 Colab 配额或平台控制。
+- 演示指标为模拟数据，不代表真实 Colab 会话。
+
+## 开发
+
+提交改动前，运行完整的仓库检查：
+
+```bash
+scripts/verify.sh
+```
+
+单元测试会模拟 `colab` CLI 调用，并使用临时路径保存本地状态。不要让测试连接真实 Colab 会话或读写你的真实本地数据。
+
+## 致谢
+
+Colab Studio 受到 [`cyscjl/agy-colab-panel`](https://github.com/cyscjl/agy-colab-panel) 的启发。上游项目为 Antigravity 面板、会话保活和 Sniper 排队等设计提供了思路。Colab Studio 保留了双向 `bridge.json` 互操作能力，并增加了多卡型任务编排、更多遥测与诊断能力，以及独立的 CLI 和看板模式。
+
+详细归属说明见 [`NOTICE`](./NOTICE)。感谢 [@cyscjl](https://github.com/cyscjl) 创建原项目。
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 发布。
